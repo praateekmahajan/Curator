@@ -14,10 +14,10 @@
 
 """Step 2: Curator SemDedup (k-means + pairwise) for one variant.
 
-  global-pre    all docs                          n_clusters = --k
-  global-post   high+mid docs (<input>/hm=1)      n_clusters = --k
+  global-pre    all docs                          n_clusters = k (default 2000)
+  global-post   high+mid docs (<input>/hm=1)      n_clusters = k (default 1000: high+mid is ~1/4 of the docs)
   domain-pre    one run per domain, all docs      n_clusters = ceil(k * docs in domain / docs in variant)
-  domain-post   one run per domain, high+mid      same rule, so every variant has the same mean cluster size
+  domain-post   one run per domain, high+mid      same rule, so a domain run has its global run's mean cluster size
 
 Writes <out>/<variant>[/domain=<d>]/{kmeans_results,pairwise_results}.
 
@@ -62,20 +62,19 @@ def main() -> None:
     parser.add_argument("--out", required=True)
     parser.add_argument("--variant", required=True, choices=VARIANTS)
     parser.add_argument("--domain", type=int, help="domain code (index into study.DOMAINS); default: all, one by one")
-    parser.add_argument("--k", type=int, default=2000, help="clusters for a global variant")
+    parser.add_argument("--k", type=int, help="clusters for the global run (default: 2000 pre-, 1000 post-filter)")
     parser.add_argument("--n-probes", type=int, default=3)
     args = parser.parse_args()
 
     scope, quality = args.variant.split("-")
     input_path = args.input if quality == "pre" else f"{args.input}/hm=1"
 
-    runs = [(f"{args.out}/{args.variant}", args.k, None)]
+    k = args.k or (2000 if quality == "pre" else 1000)
+    runs = [(f"{args.out}/{args.variant}", k, None)]
     if scope == "domain":
         counts = domain_counts(input_path)
         domains = [args.domain] if args.domain is not None else range(len(DOMAINS))
-        runs = [
-            (f"{args.out}/{args.variant}/domain={d}", math.ceil(args.k * counts[d] / counts.sum()), d) for d in domains
-        ]
+        runs = [(f"{args.out}/{args.variant}/domain={d}", math.ceil(k * counts[d] / counts.sum()), d) for d in domains]
 
     client = SlurmRayClient()  # one node, or every node of the srun step
     client.start()

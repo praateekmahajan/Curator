@@ -22,6 +22,8 @@ Pooled audit: picks the threshold. Per variant x domain x quality x cosine band 
 Removal audit: checks thresholds. At each of --thresholds, a uniform draw of --per-threshold docs with
   score >= t per variant, weight 1.
 
+Every draw is spread over the k-means clusters (spread_sample): still uniform, but no large cluster is missed.
+
 Each drawn doc is judged against its max_id: the doc that would be kept. A pair drawn more than once (by both
 audits, several thresholds or several variants) is judged once. Documents are cut to --max-chars (head 3/4 +
 tail 1/4); the 100k default is ~25k tokens per document, so serve the judge with a context of at least 128k
@@ -50,12 +52,27 @@ def truncate(text: str, max_chars: int) -> str:
     return f"{text[:head]}\n[... {len(text) - head - tail} characters omitted ...]\n{text[-tail:]}"
 
 
+def spread_sample(frame: pd.DataFrame, k: int, seed: int) -> pd.DataFrame:
+    """k rows, each with probability k/len(frame), spread over clusters.
+
+    Systematic sampling over the rows sorted by (domain, cluster): every row keeps the same chance, so the draw
+    stays uniform and the weights hold, but the draws land evenly across clusters, and any cluster with at least
+    len(frame)/k rows is drawn at least once.
+    """
+    if k >= len(frame):
+        return frame
+    rng = np.random.default_rng(seed)
+    ordered = frame.sample(frac=1, random_state=seed).sort_values(["domain", "cluster"], kind="stable")
+    step = len(frame) / k
+    return ordered.iloc[(rng.uniform(0, step) + step * np.arange(k)).astype(int)]
+
+
 def draw_pooled(sample: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
     sample = sample.assign(band=band_of(sample["score"].fillna(-1).to_numpy()))
     parts = []
     for _, cell in sample[sample["band"] >= 0].groupby(["domain", "hm", "band"]):
         k = min(n, len(cell))
-        parts.append(cell.sample(k, random_state=seed).assign(weight=len(cell) / k))
+        parts.append(spread_sample(cell, k, seed).assign(weight=len(cell) / k))
     return pd.concat(parts).assign(audit="pooled", threshold=np.nan)
 
 
@@ -63,7 +80,7 @@ def draw_removed(sample: pd.DataFrame, thresholds: list[float], n: int, seed: in
     parts = []
     for t in thresholds:
         removed = sample[sample["score"] >= t]
-        parts.append(removed.sample(min(n, len(removed)), random_state=seed).assign(threshold=t))
+        parts.append(spread_sample(removed, min(n, len(removed)), seed).assign(threshold=t))
     return pd.concat(parts).assign(audit="removed", band=-1, weight=1.0)
 
 

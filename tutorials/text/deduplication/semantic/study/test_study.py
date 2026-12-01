@@ -22,7 +22,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from corpus_26snap import _read_rows, decode_rank_key
 from step1_prepare import add_derived, compute_cutoffs
-from step4_audit_pairs import draw_pooled, draw_removed, truncate
+from step4_audit_pairs import draw_pooled, draw_removed, spread_sample, truncate
 from step6_report import at_precision, at_removal, correct, curve, resolve, wilson
 from study import BAND_EDGES, band_of, hash_sample_filter, hash_sample_mask
 
@@ -63,6 +63,15 @@ def test_cutoffs_split_characters_and_deciles() -> None:
     assert table["ldec"].to_pylist() == list(range(10))
 
 
+def test_spread_sample_covers_every_cluster() -> None:
+    # 10 clusters of 100 rows: a draw of 10 takes exactly one row from each
+    frame = pd.DataFrame({"domain": 0, "cluster": np.repeat(np.arange(10), 100), "row": np.arange(1000)})
+    for seed in range(5):
+        drawn = spread_sample(frame, 10, seed)
+        assert sorted(drawn["cluster"]) == list(range(10))
+        assert drawn["row"].is_unique
+
+
 def test_band_of() -> None:
     assert band_of(np.array([0.9, 0.95, 0.9699, 0.97, 1.0])).tolist() == [-1, 0, 2, 3, len(BAND_EDGES) - 1]
 
@@ -75,7 +84,7 @@ def test_truncate_keeps_head_and_tail() -> None:
 
 
 def test_pooled_draw_weights_scale_back_to_the_sample() -> None:
-    sample = pd.DataFrame({"hm": 1, "domain": 0, "score": [0.951] * 30 + [0.999] * 5, "max_id": 1})
+    sample = pd.DataFrame({"hm": 1, "domain": 0, "cluster": np.arange(35) % 4, "score": [0.951] * 30 + [0.999] * 5})
     drawn = draw_pooled(sample, 10, seed=0)
     assert drawn.groupby("band")["weight"].sum().round(6).to_dict() == {0: 30.0, 9: 5.0}
 
@@ -159,6 +168,7 @@ def test_report_end_to_end(tmp_path, monkeypatch) -> None:  # noqa: ANN001
                 "score": np.where(rng.random(n) < 0.7, rng.uniform(0.95, 1.0, n), np.nan),
                 "max_id": rng.integers(0, n, n),
                 "keeper_hm": rng.integers(0, 2, n),
+                "cluster": rng.integers(0, 50, n),
             }
         )
         (runs / variant).mkdir(parents=True)

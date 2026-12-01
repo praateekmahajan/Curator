@@ -25,6 +25,7 @@ For each sampled doc the table says what dedup would do to it:
                              (the best over its probe clusters; NaN if it ranks first everywhere)
   max_id                     that doc: the copy that is kept if this doc is removed
   keeper_hm                  quality of the kept copy (a pre-filter variant can keep a low-quality copy)
+  cluster                    the doc's own k-means cluster (not a probe copy); step 4 spreads its draws over them
 
 A doc is removed at threshold t iff score >= t. So the share removed at any t is a filter on this table
 (step 6), and the pairs to judge are (id, max_id) rows of it (step 4). Docs with a missing domain (255) are
@@ -38,6 +39,7 @@ Writes <runs>/<variant>/sample.parquet.
 import argparse
 import glob
 
+import pandas as pd
 import pyarrow.dataset as ds
 from study import VARIANTS, hash_sample_filter
 
@@ -77,6 +79,15 @@ def main() -> None:
     )
 
     sample = docs.merge(best, on="id", how="left")
+
+    # Home cluster: k-means writes <run>/kmeans_results/centroid=<c>/, probe copies flagged with is_probe.
+    homes = [
+        ds.dataset(path, format="parquet", partitioning="hive")
+        .to_table(columns=["id", "centroid"], filter=keep & ~ds.field("is_probe"))
+        .to_pandas()
+        for path in glob.glob(f"{args.runs}/{args.variant}/**/kmeans_results", recursive=True)
+    ]
+    sample["cluster"] = sample["id"].map(pd.concat(homes).drop_duplicates("id").set_index("id")["centroid"])
 
     # Quality of the kept doc: in a pre-filter variant a high+mid doc can lose to a low-quality one.
     keepers = (

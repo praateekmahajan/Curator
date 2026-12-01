@@ -7,13 +7,13 @@ stages and workflows, and writes files you can inspect before running the next s
 | Variant | k-means over | Clusters |
 |---|---|---|
 | `global-pre` | all docs | 2000 |
-| `global-post` | high+mid docs (top 50% of tokens by quality score) | 2000 |
+| `global-post` | high+mid docs (top 50% of tokens by quality score) | 1000 |
 | `domain-pre` | all docs, one run per domain | scaled down by the domain's size (below) |
 | `domain-post` | high+mid docs, one run per domain | same rule |
 
-A per-domain run gets `ceil(2000 x docs in the domain / docs in the variant)` clusters, so every run has the same
-mean cluster size as the global one. For example, if a domain holds 5% of the docs it gets 100 clusters, and a
-domain with 0.5% gets 10.
+A per-domain run gets `ceil(k x docs in the domain / docs in the variant)` clusters, with k = 2000 before and 1000
+after quality filtering, so every domain run has the same mean cluster size as its global run. For example, before
+filtering a domain that holds 5% of the docs gets 100 clusters, and a domain with 0.5% gets 10.
 
 All variants use 3 probes (a doc is compared in its 3 nearest clusters) and the same keep order. The first doc in
 this order is the one kept:
