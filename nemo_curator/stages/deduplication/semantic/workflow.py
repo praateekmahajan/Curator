@@ -35,15 +35,17 @@ from nemo_curator.pipeline import Pipeline
 from nemo_curator.pipeline.workflow import WorkflowBase, WorkflowRunResult
 
 # Stage imports
-from nemo_curator.stages.deduplication.semantic.identify_duplicates import IdentifyDuplicatesStage
+from nemo_curator.stages.deduplication.semantic.identify_duplicates import IdentifyDuplicatesStage, count_unique_ids
 from nemo_curator.stages.deduplication.semantic.kmeans import (
     KMeansEmbeddingOutputDtype,
     KMeansStage,
     validate_embedding_output_dtype,
+    validate_n_probes,
 )
 from nemo_curator.stages.deduplication.semantic.pairwise import (
     PairwiseComputeDtype,
     PairwiseStage,
+    validate_probe_ranking,
 )
 from nemo_curator.stages.deduplication.semantic.ranking import RankingStrategy
 from nemo_curator.utils.file_utils import create_or_overwrite_dir
@@ -109,6 +111,8 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
         # Pairwise precision (appended for positional compatibility)
         pairwise_compute_dtype: PairwiseComputeDtype = "float16",
         kmeans_embedding_output_dtype: KMeansEmbeddingOutputDtype = "float16",
+        n_probes: int = 1,
+        probe_distance_ratio: float | None = 1.05,
     ):
         """
         Initialize the semantic deduplication workflow.
@@ -146,6 +150,13 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
             ranking_strategy: Custom ranking strategy (overrides which_to_keep)
             pairwise_compute_dtype: Multiplication precision for Pairwise, or ``"auto"`` to retain decoded precision.
             pairwise_batch_size: Positive batch size for the bounded Pairwise workspace.
+            n_probes: Clusters each row is compared in. Rows are also copied into the KMeans files of their
+                ``n_probes - 1`` nearest other clusters (more rows, same number of files) and compared there in both
+                directions. On g600, recall of global duplicates at cos 0.99 went from 78% (1) to 96% (2) and 98% (3);
+                each extra probe adds up to one copy of the data and about 2x the Pairwise GEMM of ``n_probes=1``.
+                Requires a ranking that includes ``id_field`` (the default ``"hard"``/``"easy"`` rankings do).
+            probe_distance_ratio: Skip a copy whose centroid is farther than this times the row's distance to its own
+                centroid (1.05 drops 8-14% of copies on g600 at no measurable recall cost). None always copies.
 
             # Duplicate identification parameters (optional)
             eps: Epsilon value for duplicate identification
@@ -197,6 +208,8 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
             raise ValueError(msg)
         self.pairwise_compute_dtype = pairwise_compute_dtype
         self.pairwise_batch_size = pairwise_batch_size
+        self.n_probes = n_probes
+        self.probe_distance_ratio = probe_distance_ratio
 
         # Duplicate identification parameters
         self.eps = eps
@@ -234,6 +247,8 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
             )
             raise ValueError(msg)
 
+        self._validate_probes()
+
         # Validate distance_metric
         if self.ranking_strategy is None:
             if self.distance_metric not in {"cosine", "l2"}:
@@ -252,6 +267,15 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
             missing_cols = set(cols_needed_for_ranking) - set(self.metadata_fields)
             if missing_cols:
                 msg = f"Metadata fields {missing_cols} are required for ranking"
+                raise ValueError(msg)
+
+    def _validate_probes(self) -> None:
+        validate_n_probes(self.n_probes, self.probe_distance_ratio)
+        if self.n_probes > 1:
+            if self.ranking_strategy is not None:
+                validate_probe_ranking(self.ranking_strategy, self.id_field)
+            elif self.which_to_keep == "random":
+                msg = "n_probes > 1 needs one ranking across clusters; use which_to_keep='hard' or 'easy'"
                 raise ValueError(msg)
 
     def _setup_directories(self) -> None:
@@ -295,6 +319,8 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
             fit_data_fraction=self.fit_data_fraction,
             embedding_output_dtype=self.kmeans_embedding_output_dtype,
             cache_path=None,  # do not save KMeans centroids (user should run KMeansStage directly instead)
+            n_probes=self.n_probes,
+            probe_distance_ratio=self.probe_distance_ratio,
             read_kwargs=self.read_kwargs,
             write_kwargs=self.cache_kwargs,
         )
@@ -320,6 +346,7 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
             ranking_strategy=self.ranking_strategy,
             compute_dtype=self.pairwise_compute_dtype,
             pairwise_batch_size=self.pairwise_batch_size,
+            n_probes=self.n_probes,
             verbose=self.verbose,
             which_to_keep=self.which_to_keep,
             sim_metric=self.distance_metric,
@@ -367,6 +394,7 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
         logger.info(f"KMeans embedding output dtype: {self.kmeans_embedding_output_dtype}")
         logger.info(f"Pairwise compute dtype: {self.pairwise_compute_dtype}")
         logger.info(f"Pairwise batch size: {self.pairwise_batch_size}")
+        logger.info(f"Probes per row: {self.n_probes} (distance ratio cap {self.probe_distance_ratio})")
         logger.info(f"Random state: {self.random_state}")
         logger.info("=" * 60)
 
@@ -422,7 +450,12 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
 
             # Count duplicates if identified
             num_duplicates_identified = 0
-            if self.eps is not None and pairwise_results:
+            if self.eps is not None and self.n_probes > 1:
+                # A row with copies can be flagged in several output files.
+                num_duplicates_identified = count_unique_ids(
+                    self.duplicates_output_path, self.write_kwargs.get("storage_options")
+                )
+            elif self.eps is not None and pairwise_results:
                 for task in pairwise_results:
                     if hasattr(task, "_metadata") and "num_removed" in task._metadata:
                         num_duplicates_identified += task._metadata["num_removed"]

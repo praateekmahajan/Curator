@@ -15,7 +15,6 @@
 import os
 import time
 from dataclasses import dataclass
-from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal
 
 import cudf
@@ -34,6 +33,7 @@ from nemo_curator.utils.file_utils import check_disallowed_kwargs, get_all_file_
 from .pairwise_io import ClusterWiseFilePartitioningStage
 from .ranking import RankingStrategy
 from .utils import (
+    IS_PROBE_COL,
     break_parquet_partition_into_groups,
     get_array_from_df,
     read_parquet_file_info,
@@ -137,57 +137,101 @@ def pairwise_cosine_similarity_batched(
     workspace, without changing which neighbor the full masked matrix would select.
     Multiplication and returned scores use the prepared CUDA tensor's dtype.
     """
+    return max_similarity_to_ranked_prefix(
+        cluster_reps, cluster_reps, torch.arange(len(cluster_reps), device=cluster_reps.device), batch_size
+    )
+
+
+def max_similarity_to_ranked_prefix(
+    candidates: "torch.Tensor",
+    queries: "torch.Tensor",
+    prefix_lengths: "torch.Tensor",
+    batch_size: int = 1024,
+) -> tuple["cp.ndarray", "cp.ndarray"]:
+    """Return, for each query, its most similar row of ``candidates[:prefix_lengths[q]]`` and that row's index.
+
+    ``prefix_lengths`` must be non-decreasing. A query with an empty prefix scores zero at index zero.
+    ``pairwise_cosine_similarity_batched`` is the case ``queries = candidates`` with ``prefix_lengths[i] = i``;
+    multi-probe Pairwise also uses it for copies of other clusters' rows against the rows ranked ahead of them.
+    """
     validate_pairwise_batch_size(batch_size)
-    if not cluster_reps.is_cuda:
-        msg = "pairwise_cosine_similarity_batched requires a CUDA tensor"
+    if not (candidates.is_cuda and queries.is_cuda):
+        msg = "max_similarity_to_ranked_prefix requires CUDA tensors"
         raise ValueError(msg)
 
-    num_rows = len(cluster_reps)
-    max_similarity = torch.zeros(num_rows, dtype=cluster_reps.dtype, device=cluster_reps.device)
-    max_indices = torch.zeros(num_rows, dtype=torch.int64, device=cluster_reps.device)
-    if not num_rows:
+    num_queries = len(queries)
+    max_similarity = torch.zeros(num_queries, dtype=queries.dtype, device=queries.device)
+    max_indices = torch.zeros(num_queries, dtype=torch.int64, device=queries.device)
+    if not num_queries:
         return cp.asarray(max_similarity), cp.asarray(max_indices)
 
-    batch_size = min(batch_size, num_rows)
-    pairwise_sim_workspace = torch.empty(
-        (num_rows, batch_size),
-        dtype=cluster_reps.dtype,
-        device=cluster_reps.device,
-    )
-    invalid_batch_triangle = torch.ones(
-        (batch_size, batch_size),
-        dtype=torch.bool,
-        device=cluster_reps.device,
-    ).tril_()
+    batch_size = min(batch_size, num_queries)
+    host_lengths = prefix_lengths.cpu()  # batch bounds without a device sync per batch
+    workspace = torch.empty((int(host_lengths[-1]), batch_size), dtype=queries.dtype, device=queries.device)
 
-    for start_idx in range(0, num_rows, batch_size):
-        end_idx = min(start_idx + batch_size, num_rows)
-        batch_width = end_idx - start_idx
+    for start_idx in range(0, num_queries, batch_size):
+        end_idx = min(start_idx + batch_size, num_queries)
+        stop = int(host_lengths[end_idx - 1])
+        if stop == 0:
+            continue
+        # torch.mm stores candidates by query columns. Candidates before the batch's shortest prefix are
+        # valid for every query; between the shortest and longest prefix, mask each query's later rows.
+        pairwise_sim_matrix = workspace[:stop, : end_idx - start_idx]
+        torch.mm(candidates[:stop], queries[start_idx:end_idx].T, out=pairwise_sim_matrix)
+        first = int(host_lengths[start_idx])
+        rows = torch.arange(first, stop, device=queries.device)[:, None]
+        pairwise_sim_matrix[first:stop].masked_fill_(rows >= prefix_lengths[None, start_idx:end_idx], -torch.inf)
+        max_similarity[start_idx:end_idx], max_indices[start_idx:end_idx] = torch.max(pairwise_sim_matrix, dim=0)
 
-        # In the conceptual query-by-candidate matrix above, only the strict lower
-        # triangle is valid. torch.mm below stores its transpose (candidate rows by
-        # query columns), so only the candidate prefix through this query block can
-        # contain valid entries.
-        candidate_reps = cluster_reps[:end_idx]
-        pairwise_sim_matrix = pairwise_sim_workspace[:end_idx, :batch_width]
-        torch.mm(candidate_reps, cluster_reps[start_idx:end_idx].T, out=pairwise_sim_matrix)
-
-        # Candidate rows from earlier blocks remain valid. Within the current block,
-        # candidate row >= query column represents self or a later-ranked candidate;
-        # that is the diagonal/lower triangle in this transposed workspace.
-        pairwise_sim_matrix[start_idx:end_idx].masked_fill_(
-            invalid_batch_triangle[:batch_width, :batch_width],
-            -torch.inf,
-        )
-
-        max_values, batch_max_indices = torch.max(pairwise_sim_matrix, dim=0)
-        if start_idx == 0:
-            max_values[0] = 0.0
-            batch_max_indices[0] = 0
-        max_similarity[start_idx:end_idx] = max_values
-        max_indices[start_idx:end_idx] = batch_max_indices
-
+    empty = prefix_lengths == 0
+    max_similarity.masked_fill_(empty, 0)
+    max_indices.masked_fill_(empty, 0)
     return cp.asarray(max_similarity), cp.asarray(max_indices)
+
+
+def validate_probe_ranking(ranking_strategy: RankingStrategy, id_field: str) -> None:
+    """Multi-probe compares a row in several clusters, so every cluster must rank rows in one total order."""
+    if ranking_strategy.strategy != "sort" or id_field not in ranking_strategy.metadata_cols:
+        msg = f"n_probes > 1 requires a 'sort' ranking whose metadata_cols include {id_field!r} as a tie-breaker"
+        raise ValueError(msg)
+
+
+def _matches_frame(ids: "cudf.Series", max_ids: "cudf.Series", similarity: "cp.ndarray") -> "cudf.DataFrame":
+    # cuDF has no numeric FP16 column, so retain FP16 through the reduction and promote only when materializing.
+    return cudf.DataFrame(
+        {"id": ids, "max_id": max_ids, "cosine_sim_score": similarity.astype(cp.float32, copy=False)}
+    )
+
+
+def _rank_embeddings(
+    frames: list["cudf.DataFrame"], embedding_col: str, order: "cp.ndarray", num_sources: int
+) -> "cp.ndarray":
+    """Gather the frames' embeddings so that row ``i`` of the result is source row ``order[i]``.
+
+    Source rows missing from ``order`` (the other side of a multi-probe split) are skipped.
+    """
+    destination_indices = cp.full(num_sources, -1, dtype=cp.int64)
+    destination_indices[order] = cp.arange(len(order), dtype=cp.int64)
+    ranked_embeddings = None
+    source_offset = 0
+    for frame in frames:
+        embeddings = _decode_embedding_array(frame, embedding_col)
+        if ranked_embeddings is None:
+            ranked_embeddings = cp.empty((len(order), embeddings.shape[1]), dtype=embeddings.dtype)
+        if embeddings.shape[1:] != ranked_embeddings.shape[1:] or embeddings.dtype != ranked_embeddings.dtype:
+            msg = "All Pairwise embedding files must have the same width and storage dtype"
+            raise TypeError(msg)
+        source_stop = source_offset + len(embeddings)
+        destination = destination_indices[source_offset:source_stop]
+        if len(order) < num_sources:
+            keep = destination >= 0
+            destination, embeddings = destination[keep], embeddings[keep]
+        ranked_embeddings[destination] = embeddings
+        source_offset = source_stop
+    if source_offset != num_sources:
+        msg = f"Pairwise metadata contained {num_sources} rows but embedding reads returned {source_offset}"
+        raise RuntimeError(msg)
+    return ranked_embeddings
 
 
 class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask], DeduplicationIO):
@@ -204,6 +248,7 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
         read_kwargs: dict[str, Any] | None = None,
         write_kwargs: dict[str, Any] | None = None,
         compute_dtype: PairwiseComputeDtype = "float32",
+        n_probes: int = 1,
     ):
         """Initialize the pairwise cosine similarity stage.
 
@@ -217,7 +262,12 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
             compute_dtype: Multiplication dtype. ``"auto"`` retains the decoded embedding precision.
             read_kwargs: Kwargs for reading parquet files.
             write_kwargs: Kwargs for writing parquet files.
+            n_probes: The KMeans ``n_probes``. With > 1, rows with ``is_probe`` set are copies of other clusters' rows;
+                own rows and copies are compared in both directions (copies are not compared with each other).
         """
+        if n_probes > 1:
+            validate_probe_ranking(ranking_strategy, id_field)
+        self.n_probes = n_probes
         self.id_field = id_field
         self.embedding_field = embedding_field
         self.output_path = output_path
@@ -278,7 +328,8 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
 
         footer_start = time.perf_counter()
         additional_cols = self.ranking_strategy.metadata_cols if self.ranking_strategy.strategy == "sort" else []
-        metadata_cols = list(dict.fromkeys([self.id_field, *additional_cols]))
+        probe_cols = [IS_PROBE_COL] if self.n_probes > 1 else []
+        metadata_cols = list(dict.fromkeys([self.id_field, *additional_cols, *probe_cols]))
         columns = [*metadata_cols, self.embedding_field]
         file_info = read_parquet_file_info(
             input_files,
@@ -300,7 +351,12 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
             for group in break_parquet_partition_into_groups(file_info)
         ]
         read_time = time.perf_counter() - read_start
-        if not frames or not any(len(frame) for frame in frames):
+        # A cluster may hold only probe copies of other clusters' rows; with no own rows they match nothing here.
+        if (
+            not frames
+            or not any(len(frame) for frame in frames)
+            or (self.n_probes > 1 and all(frame[IS_PROBE_COL].all() for frame in frames))
+        ):
             logger.warning(f"No data found for cluster {cluster_id}")
             return FileGroupTask(
                 dataset_name=task.dataset_name,
@@ -309,80 +365,46 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
                 data=[],
             )
 
-        metadata_cluster_df = cudf.concat([frame[metadata_cols] for frame in frames], ignore_index=True).reset_index(
-            drop=True
-        )
-        num_rows = len(metadata_cluster_df)
-        if num_rows == 1:
-            result_df = cudf.DataFrame(
-                {
-                    "id": metadata_cluster_df[self.id_field],
-                    "max_id": metadata_cluster_df[self.id_field],
-                    "cosine_sim_score": cudf.Series([0], dtype="float32"),
-                }
-            )
-            write_start = time.perf_counter()
-            self.write_parquet(
-                result_df, output_path, storage_options=self.output_storage_options, index=False, **self.write_kwargs
-            )
-            self._log_metrics(
-                {
-                    "pairwise_file_discovery_time": discovery_time,
-                    "pairwise_footer_scan_time": footer_time,
-                    "pairwise_read_time": read_time,
-                    "pairwise_rank_time": 0.0,
-                    "pairwise_conversion_time": 0.0,
-                    "pairwise_compute_time": 0.0,
-                    "pairwise_write_time": time.perf_counter() - write_start,
-                }
-            )
-            return FileGroupTask(
-                dataset_name=task.dataset_name,
-                _metadata={
-                    **task._metadata,
-                    "centroid_id": cluster_id,
-                },
-                _stage_perf=task._stage_perf,
-                data=[os.path.join(self.output_path, f"cluster_{cluster_id}.parquet")],
-            )
-
+        # Rank own rows and probe rows (copies of other clusters' rows whose nearest other centroid is this one) in one
+        # order. Own rows are compared with the own and probe rows ranked ahead of them, probe rows with the own
+        # rows ranked ahead of them. Probe rows are not compared with each other (a pair is found where one row
+        # lives and the other probes).
         rank_start = time.perf_counter()
-        metadata_cluster_df["_original_idx"] = metadata_cluster_df.index
-        ranked_metadata_df = self.ranking_strategy.rank_cluster(metadata_cluster_df)
-        reorder_indices = ranked_metadata_df["_original_idx"].values
-        ranked_metadata_df = ranked_metadata_df.drop(columns=["_original_idx"])
-        destination_indices = cp.empty(num_rows, dtype=cp.int64)
-        destination_indices[reorder_indices] = cp.arange(num_rows, dtype=cp.int64)
+        metadata_df = cudf.concat([frame[metadata_cols] for frame in frames], ignore_index=True)
+        num_sources = len(metadata_df)
+        metadata_df["_original_idx"] = metadata_df.index
+        ranked_sources = self.ranking_strategy.rank_cluster(metadata_df)["_original_idx"].values
+        own_order, probe_order = ranked_sources, ranked_sources[:0]
+        if self.n_probes > 1:
+            is_own_row = ~metadata_df[IS_PROBE_COL].values[ranked_sources]
+            own_order, probe_order = ranked_sources[is_own_row], ranked_sources[~is_own_row]
+            # How many rows of the other kind are ranked ahead of each row.
+            own_prefix = cp.cumsum(~is_own_row)[is_own_row]
+            probe_prefix = cp.cumsum(is_own_row)[~is_own_row]
 
-        first_embeddings = _decode_embedding_array(frames[0], self.embedding_field)
-        ranked_embeddings = cp.empty((num_rows, first_embeddings.shape[1]), dtype=first_embeddings.dtype)
-        source_offset = 0
-        embedding_arrays = (_decode_embedding_array(frame, self.embedding_field) for frame in frames[1:])
-        for embeddings in chain([first_embeddings], embedding_arrays):
-            if embeddings.shape[1:] != ranked_embeddings.shape[1:] or embeddings.dtype != ranked_embeddings.dtype:
-                msg = "All Pairwise embedding files must have the same width and storage dtype"
-                raise TypeError(msg)
-            source_stop = source_offset + len(embeddings)
-            ranked_embeddings[destination_indices[source_offset:source_stop]] = embeddings
-            source_offset = source_stop
-        if source_offset != num_rows:
-            msg = f"Pairwise metadata contained {num_rows} rows but embedding reads returned {source_offset}"
-            raise RuntimeError(msg)
-        del embeddings, first_embeddings, embedding_arrays, frames
-        cluster_embeddings = torch.as_tensor(ranked_embeddings, device="cuda")
+        ids = metadata_df[self.id_field]
+        own_ids = ids.iloc[own_order].reset_index(drop=True)
+        probe_ids = ids.iloc[probe_order].reset_index(drop=True)
+        num_rows = len(own_order)
+        cluster_embeddings = torch.as_tensor(
+            _rank_embeddings(frames, self.embedding_field, own_order, num_sources), device="cuda"
+        )
+        probe_embeddings = None
+        if len(probe_order):
+            probe_embeddings = torch.as_tensor(
+                _rank_embeddings(frames, self.embedding_field, probe_order, num_sources), device="cuda"
+            )
+        del frames, metadata_df
         # Finish queued reordering before closing the rank timing interval.
         torch.cuda.synchronize()
         rank_time = time.perf_counter() - rank_start
 
-        ids = ranked_metadata_df[self.id_field]
-
         conversion_start = time.perf_counter()
         resolved_compute_dtype = _resolve_compute_dtype(cluster_embeddings, self.compute_dtype)
-        storage_was_converted = cluster_embeddings.dtype != resolved_compute_dtype
         cluster_embeddings = cluster_embeddings.to(dtype=resolved_compute_dtype)
+        if probe_embeddings is not None:
+            probe_embeddings = probe_embeddings.to(dtype=resolved_compute_dtype)
         torch.cuda.synchronize()
-        if storage_was_converted:
-            ranked_embeddings = None
         conversion_time = time.perf_counter() - conversion_start
 
         # Compute pairwise similarities after any requested precision conversion.
@@ -392,21 +414,37 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
         # Finish the matrix multiplications before recording compute time and
         # returning their now-unused Torch workspace to the allocator.
         torch.cuda.synchronize()
-        del cluster_embeddings, ranked_embeddings
         compute_time = time.perf_counter() - compute_start
+        max_ids = own_ids.iloc[max_indices].reset_index(drop=True)
+        probe_matches = []
 
-        # Convert indices back to IDs
-        max_indices_id = ids.iloc[max_indices].reset_index(drop=True)
+        probe_compute_start = time.perf_counter()
+        if probe_embeddings is not None:
+            # Probe rows against own rows ranked ahead (F x H), and own rows against probe rows ranked ahead (H x F).
+            probe_similarity, probe_indices = max_similarity_to_ranked_prefix(
+                cluster_embeddings, probe_embeddings, torch.as_tensor(probe_prefix), self.pairwise_batch_size
+            )
+            reverse_similarity, reverse_indices = max_similarity_to_ranked_prefix(
+                probe_embeddings, cluster_embeddings, torch.as_tensor(own_prefix), self.pairwise_batch_size
+            )
+            better = (own_prefix > 0) & (reverse_similarity > max_similarity)
+            max_similarity = cp.where(better, reverse_similarity, max_similarity)
+            max_ids = max_ids.where(~better, probe_ids.iloc[reverse_indices].reset_index(drop=True))
+            matched = probe_prefix > 0
+            probe_matches = [
+                _matches_frame(
+                    probe_ids[matched].reset_index(drop=True),
+                    own_ids.iloc[probe_indices[matched]].reset_index(drop=True),
+                    probe_similarity[matched],
+                )
+            ]
+        torch.cuda.synchronize()
+        del cluster_embeddings, probe_embeddings
+        probe_compute_time = time.perf_counter() - probe_compute_start
 
-        # Create result dataframe
-        points_to_remove_df = cudf.DataFrame(
-            {
-                "id": ids,
-                "max_id": max_indices_id,
-                # cuDF has no numeric FP16 column, so retain FP16 through the
-                # reduction and promote only when materializing the output.
-                "cosine_sim_score": max_similarity.astype(cp.float32, copy=False),
-            }
+        # A row compared in two clusters appears once in each; IdentifyDuplicatesStage removes it once.
+        points_to_remove_df = cudf.concat(
+            [_matches_frame(own_ids, max_ids, max_similarity), *probe_matches], ignore_index=True
         )
         # Write results
         write_start = time.perf_counter()
@@ -418,17 +456,18 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
             **self.write_kwargs,
         )
         write_time = time.perf_counter() - write_start
-        self._log_metrics(
-            {
-                "pairwise_file_discovery_time": discovery_time,
-                "pairwise_footer_scan_time": footer_time,
-                "pairwise_read_time": read_time,
-                "pairwise_rank_time": rank_time,
-                "pairwise_conversion_time": conversion_time,
-                "pairwise_compute_time": compute_time,
-                "pairwise_write_time": write_time,
-            }
-        )
+        metrics = {
+            "pairwise_file_discovery_time": discovery_time,
+            "pairwise_footer_scan_time": footer_time,
+            "pairwise_read_time": read_time,
+            "pairwise_rank_time": rank_time,
+            "pairwise_conversion_time": conversion_time,
+            "pairwise_compute_time": compute_time,
+            "pairwise_write_time": write_time,
+        }
+        if self.n_probes > 1:
+            metrics["pairwise_probe_compute_time"] = probe_compute_time
+        self._log_metrics(metrics)
 
         if self.verbose:
             logger.debug(
@@ -466,6 +505,7 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
     sim_metric: Literal["cosine", "l2"] = "cosine"
     random_seed: int = 42
     compute_dtype: PairwiseComputeDtype = "float32"
+    n_probes: int = 1
 
     def __post_init__(self):
         """Initialize parent class after dataclass initialization."""
@@ -512,5 +552,6 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
                 compute_dtype=self.compute_dtype,
                 read_kwargs=self.read_kwargs,
                 write_kwargs=self.write_kwargs,
+                n_probes=self.n_probes,
             ),
         ]
