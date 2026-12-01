@@ -162,7 +162,7 @@ def read(path: str, dims: int | None) -> pyarrow.Table: ...  # one file -> the a
 def fetch_texts(ids: numpy.ndarray) -> pandas.DataFrame: ...  # columns id, text (the field that was embedded)
 ```
 
-Step 1 computes the corpus's own cutoffs by default, so high+mid is the top 50% of that corpus's tokens. To put a
+Step 1 computes the corpus's own cutoffs by default, weighting by characters, so high+mid is the top 50% of that corpus's characters. `established_cutoffs.json` holds the production cutoffs of this quality classifier (high >= 0.484, mid >= 0.235, set on tokens; characters give 0.497 / 0.255) and the study runs both corpora with it: `--cutoffs established_cutoffs.json`. To put a
 second corpus on the first one's scale instead, pass `--cutoffs <first corpus>/cutoffs.json`.
 
 ## Files

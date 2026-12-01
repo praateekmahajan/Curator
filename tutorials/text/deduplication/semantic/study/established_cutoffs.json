@@ -1,0 +1,27 @@
+{
+ "hm_cut": 0.235,
+ "high_cut": 0.484,
+ "qdec_edges": [
+  0.013737146649509676,
+  0.02989697828888893,
+  0.055589139461517334,
+  0.07752843201160431,
+  0.09864066913723946,
+  0.13260430097579956,
+  0.19575963467359536,
+  0.2985016405582428,
+  0.42197353541851035
+ ],
+ "ldec_edges": [
+  164.0,
+  335.0,
+  554.0,
+  862.0,
+  1279.0,
+  1854.0,
+  2657.0,
+  3900.0,
+  6634.0
+ ],
+ "source": "established high (>= 0.484, top 20% of tokens) and mid (>= 0.235, next 30%) cutoffs of the en_261013_octen_embedding_0.6b quality score; decile edges from a 1% sample of the 26 snapshots (90.6M docs; they match en-extract/rank/deciles.json)"
+}
