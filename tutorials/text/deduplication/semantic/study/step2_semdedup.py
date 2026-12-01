@@ -25,6 +25,9 @@ No threshold is applied here (eps=None). pairwise_results holds, for every doc, 
 ahead of it (max_id, cosine_sim_score). Steps 3-6 read removal at any threshold from it; step 7 applies the
 chosen one.
 
+At scale, give each domain of a per-domain variant its own job (--domain): runs that share one Ray cluster keep the
+previous runs' GPU memory pools, and later domains ran out of GPU memory on the 26 snapshots.
+
 Run k-means and pairwise as separate jobs to size the pairwise job (see pairwise_plan):
     --stages kmeans    then    --stages plan    then    --stages pairwise   (resumes: skips finished clusters)
 
