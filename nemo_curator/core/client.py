@@ -426,8 +426,8 @@ class SlurmRayClient(RayClient):
                 self._wait_for_workers()
         else:
             # Worker node — read the port the head actually chose, then connect.
-            head_ip = socket.gethostbyname(self._slurm_nodes[0])
-            actual_port = self._read_head_port(slurm_job_id)
+            written_ip, actual_port = self._read_head_address(slurm_job_id)
+            head_ip = written_ip or socket.gethostbyname(self._slurm_nodes[0])
             self.ray_port = actual_port
             logger.info(f"SlurmRayClient worker {node_id}: connecting to head at {head_ip}:{self.ray_port}")
             sys.exit(self._run_as_worker(head_ip))
@@ -463,7 +463,10 @@ class SlurmRayClient(RayClient):
         return os.path.join(broadcast_dir, f"ray_head_port_{slurm_job_id}")
 
     def _write_head_port(self, slurm_job_id: str) -> None:
-        """Write the actual Ray GCS port to a shared file so workers can read it.
+        """Write the head's actual Ray GCS address (``ip:port``) to a shared file so workers can read it.
+
+        The IP is the one the head bound to. Workers must not resolve the head's Slurm hostname instead: on
+        multi-homed nodes (e.g. GB300) that can return another interface, where the GCS port is refused.
 
         Uses an atomic write-then-rename so workers never observe an empty or
         partially-written file (important on Lustre / NFS where open() truncates
@@ -473,26 +476,32 @@ class SlurmRayClient(RayClient):
         broadcast_dir = os.path.dirname(port_file)
         with tempfile.NamedTemporaryFile(mode="w", dir=broadcast_dir, delete=False) as f:
             tmp_path = f.name
-            f.write(str(self.ray_port))
+            f.write(os.environ.get("RAY_ADDRESS", str(self.ray_port)))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, port_file)  # atomic on POSIX
-        logger.info(f"SlurmRayClient head: wrote port {self.ray_port} to {port_file}")
+        logger.info(f"SlurmRayClient head: wrote {os.environ.get('RAY_ADDRESS', self.ray_port)} to {port_file}")
 
     def _read_head_port(self, slurm_job_id: str, timeout_s: int = 600) -> int:
         """Wait for the head to write its port file and return the port number."""
+        return self._read_head_address(slurm_job_id, timeout_s)[1]
+
+    def _read_head_address(self, slurm_job_id: str, timeout_s: int = 600) -> tuple[str | None, int]:
+        """Wait for the head's port file; return (head IP, or None for a port-only file, port)."""
         port_file = self._head_port_file(slurm_job_id)
         deadline = time.time() + timeout_s
         while time.time() < deadline:
             if os.path.exists(port_file):
                 try:
                     with open(port_file) as f:
-                        port = int(f.read().strip())
+                        ip, _, port = f.read().strip().rpartition(":")
+                        port = int(port)
                 except (ValueError, OSError):
                     pass  # file may be partially written; retry
                 else:
-                    logger.info(f"SlurmRayClient worker: read head port {port} from {port_file}")
-                    return port
+                    logger.info(f"SlurmRayClient worker: read head address {ip or '?'}:{port} from {port_file}")
+                    self._read_port_file = port_file
+                    return ip or None, port
             time.sleep(2)
         msg = f"Timed out waiting for head port file {port_file} after {timeout_s}s"
         raise TimeoutError(msg)
@@ -522,6 +531,12 @@ class SlurmRayClient(RayClient):
         logger.info(f"Ray worker starting: {' '.join(cmd)}")
         result = subprocess.run(cmd, check=False)  # noqa: S603
         logger.info(f"Ray worker exited with code {result.returncode}")
+        # The head removes its port file in stop() before killing GCS. A worker that loses GCS after that saw a
+        # clean shutdown, not a failure (ray start --block exits non-zero either way).
+        port_file = getattr(self, "_read_port_file", None)  # set when this worker read the head's address
+        if result.returncode != 0 and port_file and not os.path.exists(port_file):
+            logger.info("Ray head shut down cleanly (port file removed); treating worker exit as success")
+            return 0
         return result.returncode
 
     def _cleanup_local_ray(self) -> None:
