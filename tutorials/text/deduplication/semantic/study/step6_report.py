@@ -32,13 +32,14 @@ Measures, for a slice of a variant (quality all / hm / low, domain all / each) a
   keeper_low                   share of the removals whose kept copy is low quality (pre-filter variants)
 
 <audit>/report.md, for --definition (default template):
-  1. Summary: per variant and quality, the threshold that removes --target-removal of the tokens (with its
-     precision and recall), and the lowest threshold whose false-removal rate stays <= --max-false-removal at it
-     and every higher threshold (with its removal and recall). Pre- vs post-filter thresholds sit side by side.
-  2. Per-domain recommendation: that threshold per domain, or "skip" when it removes < --min-removal of the
-     domain's tokens or the false-removal target is never met.
-  3. Data shift: share of tokens per domain (and high+mid) before and after removal, with the per-domain
-     recommendation and with the single summary threshold.
+  1. Summary: per variant and quality, for each --target-removal (default 15% and 20% of tokens) the threshold
+     that removes it (with its precision and recall), and for each --max-false-removal (default 10% and 15%) the
+     lowest threshold whose false-removal rate stays within it there and at every higher threshold (with its
+     removal and recall). Pre- vs post-filter thresholds sit side by side.
+  2. Per-domain recommendation, per rate: that threshold per domain, or "skip" when it removes < --min-removal of
+     the domain's tokens or the rate is never met.
+  3. Data shift: share of tokens per domain (and high+mid) before and after removal at each rate, with the
+     per-domain recommendation and with the single summary threshold.
   4. Removal audit: precision with a Wilson 95% interval at each audited threshold, next to the pooled estimate.
   5. Judge: pairs, resolution and relation types.
 CSV files next to it hold every definition: curves.csv (each measure on a 0.0005 threshold grid for every slice),
@@ -201,10 +202,12 @@ def all_curves(draws: pd.DataFrame, samples: dict, args: argparse.Namespace) -> 
                 key = {"variant": variant, "quality": quality, "domain": domain}
                 curves.append(c.assign(**key))
                 named = [
-                    ("fixed_tokens", at_removal(c, args.target_removal)),
-                    ("fixed_docs", at_removal(c, args.target_removal, "removed_docs")),
+                    (f"fixed_{unit}@{t}", at_removal(c, t, f"removed_{unit}"))
+                    for t in args.target_removal
+                    for unit in ("chars", "docs")
                 ] + [
-                    (f"max_false_{x}", at_precision(c, x, 1 - args.max_false_removal, args.min_judged))
+                    (f"max_false_{x}@{r}", at_precision(c, x, 1 - r, args.min_judged))
+                    for r in args.max_false_removal
                     for x in DEFINITIONS
                 ]
                 points += [{**key, "point": name, **row.to_dict()} for name, row in named]
@@ -221,70 +224,95 @@ def lookup(points: pd.DataFrame, variant: str, quality: str, domain: str | int, 
     return hit.iloc[0]
 
 
-def summary_rows(points: pd.DataFrame, samples: dict, d: str, args: argparse.Namespace) -> list[dict]:
+def fixed_removal_rows(points: pd.DataFrame, samples: dict, d: str, targets: list[float]) -> list[dict]:
+    """Per variant x quality x target: the threshold that removes that share of tokens, and what it gets."""
     rows = []
     for variant in samples:
         for quality in ("all", "hm"):
-            fixed = lookup(points, variant, quality, "all", "fixed_tokens")
-            safe = lookup(points, variant, quality, "all", f"max_false_{d}")
-            rows.append(
-                {
-                    "variant": variant,
-                    "quality": quality,
-                    f"t @ {pct(args.target_removal)} tokens": thr(fixed["threshold"]),
-                    "precision": pct(fixed[f"precision_{d}"]),
-                    "recall": pct(fixed[f"recall_{d}"]),
-                    f"t @ <={pct(args.max_false_removal)} false": thr(safe["threshold"]),
-                    "tokens removed": pct(safe["removed_chars"]),
-                    "docs removed": pct(safe["removed_docs"]),
-                    "recall at t": pct(safe[f"recall_{d}"]),
-                    "kept copy low-quality": pct(safe["keeper_low"]),
-                }
-            )
+            for t in targets:
+                p = lookup(points, variant, quality, "all", f"fixed_chars@{t}")
+                rows.append(
+                    {
+                        "variant": variant,
+                        "quality": quality,
+                        "tokens removed (target)": pct(t),
+                        "threshold": thr(p["threshold"]),
+                        "precision": pct(p[f"precision_{d}"]),
+                        "recall": pct(p[f"recall_{d}"]),
+                        "docs removed": pct(p["removed_docs"]),
+                    }
+                )
+    return rows
+
+
+def fixed_false_rows(points: pd.DataFrame, samples: dict, d: str, rates: list[float]) -> list[dict]:
+    """Per variant x quality x rate: the lowest threshold with at most that share of wrong removals."""
+    rows = []
+    for variant in samples:
+        for quality in ("all", "hm"):
+            for r in rates:
+                p = lookup(points, variant, quality, "all", f"max_false_{d}@{r}")
+                rows.append(
+                    {
+                        "variant": variant,
+                        "quality": quality,
+                        "max wrong removals": pct(r),
+                        "threshold": thr(p["threshold"]),
+                        "tokens removed": pct(p["removed_chars"]),
+                        "docs removed": pct(p["removed_docs"]),
+                        "recall": pct(p[f"recall_{d}"]),
+                        "kept copy low-quality": pct(p["keeper_low"]),
+                    }
+                )
     return rows
 
 
 def recommendation_rows(points: pd.DataFrame, samples: dict, d: str, args: argparse.Namespace) -> pd.DataFrame:
-    """Per variant x domain (quality all: what a production run removes); `threshold_used` is NaN for a skip."""
+    """Per variant x rate x domain (quality all: what a production run removes); `threshold_used` NaN = skip."""
     rows = []
     for variant, sample in samples.items():
-        for domain in sorted(sample["domain"].unique()):
-            safe = lookup(points, variant, "all", domain, f"max_false_{d}")
-            if pd.isna(safe["threshold"]):
-                verdict = "skip: false-removal target not met"
-            elif safe["removed_chars"] < args.min_removal:
-                verdict = f"skip: removes < {pct(args.min_removal)}"
-            else:
-                verdict = f"dedup at {thr(safe['threshold'])}"
-            rows.append(
-                {
-                    "variant": variant,
-                    "domain": DOMAINS[domain],
-                    "domain_code": domain,
-                    "token share": pct(
-                        sample.loc[sample["domain"] == domain, "char_len"].sum() / sample["char_len"].sum()
-                    ),
-                    "threshold": thr(safe["threshold"]),
-                    "tokens removed": pct(safe["removed_chars"]),
-                    "recall": pct(safe[f"recall_{d}"]),
-                    "verdict": verdict,
-                    "threshold_used": safe["threshold"] if verdict.startswith("dedup") else np.nan,
-                }
-            )
+        for r in args.max_false_removal:
+            for domain in sorted(sample["domain"].unique()):
+                safe = lookup(points, variant, "all", domain, f"max_false_{d}@{r}")
+                if pd.isna(safe["threshold"]):
+                    verdict = "skip: false-removal target not met"
+                elif safe["removed_chars"] < args.min_removal:
+                    verdict = f"skip: removes < {pct(args.min_removal)}"
+                else:
+                    verdict = f"dedup at {thr(safe['threshold'])}"
+                share = sample.loc[sample["domain"] == domain, "char_len"].sum() / sample["char_len"].sum()
+                rows.append(
+                    {
+                        "variant": variant,
+                        "max wrong removals": pct(r),
+                        "domain": DOMAINS[domain],
+                        "token share": pct(share),
+                        "threshold": thr(safe["threshold"]),
+                        "tokens removed": pct(safe["removed_chars"]),
+                        "recall": pct(safe[f"recall_{d}"]),
+                        "verdict": verdict,
+                        "rate": r,
+                        "domain_code": domain,
+                        "threshold_used": safe["threshold"] if verdict.startswith("dedup") else np.nan,
+                    }
+                )
     return pd.DataFrame(rows)
 
 
-def shift_rows(points: pd.DataFrame, recommendations: pd.DataFrame, samples: dict, d: str) -> list[dict]:
+def shift_rows(
+    points: pd.DataFrame, recommendations: pd.DataFrame, samples: dict, d: str, rates: list[float]
+) -> list[dict]:
+    """Token share per domain (and high+mid, tokens kept) before and after removal, for every false-removal rate."""
     rows = []
     for variant, sample in samples.items():
         chars, score = sample["char_len"], sample["score"].fillna(-1)
-        per_domain = recommendations[recommendations["variant"] == variant].set_index("domain_code")["threshold_used"]
-        one = lookup(points, variant, "all", "all", f"max_false_{d}")["threshold"]
-        keep = {
-            "before": pd.Series(True, index=sample.index),
-            "after, per-domain": score < sample["domain"].map(per_domain).fillna(np.inf),
-            "after, one threshold": score < (one if pd.notna(one) else np.inf),
-        }
+        keep = {"before": pd.Series(True, index=sample.index)}
+        for r in rates:
+            mine = recommendations[(recommendations["variant"] == variant) & (recommendations["rate"] == r)]
+            per_domain = mine.set_index("domain_code")["threshold_used"]
+            one = lookup(points, variant, "all", "all", f"max_false_{d}@{r}")["threshold"]
+            keep[f"per-domain, <={pct(r)}"] = score < sample["domain"].map(per_domain).fillna(np.inf)
+            keep[f"one threshold, <={pct(r)}"] = score < (one if pd.notna(one) else np.inf)
         shares = {name: chars[m].groupby(sample["domain"][m]).sum() / chars[m].sum() for name, m in keep.items()}
         for domain in sorted(sample["domain"].unique()):
             rows.append(
@@ -328,8 +356,12 @@ def main() -> None:
     parser.add_argument("--runs", required=True, help="step 2 --out (holds <variant>/sample.parquet)")
     parser.add_argument("--audit", required=True, help="step 4 --out")
     parser.add_argument("--definition", default="template", choices=list(DEFINITIONS), help="for report.md")
-    parser.add_argument("--target-removal", type=float, default=0.15, help="token share for the fixed-removal point")
-    parser.add_argument("--max-false-removal", type=float, default=0.10, help="false-removal rate for the threshold")
+    parser.add_argument(
+        "--target-removal", type=float, nargs="+", default=[0.15, 0.20], help="token shares for fixed-removal points"
+    )
+    parser.add_argument(
+        "--max-false-removal", type=float, nargs="+", default=[0.10, 0.15], help="false-removal rates to meet"
+    )
     parser.add_argument("--min-removal", type=float, default=0.01, help="skip a domain that would lose less")
     parser.add_argument("--min-judged", type=int, default=30, help="judged pairs needed above a threshold")
     args = parser.parse_args()
@@ -339,9 +371,10 @@ def main() -> None:
     samples = {v: pd.read_parquet(f"{args.runs}/{v}/sample.parquet") for v in sorted(draws["variant"].unique())}
 
     curves, points = all_curves(draws, samples, args)
-    summary = summary_rows(points, samples, d, args)
+    fixed_removal = fixed_removal_rows(points, samples, d, args.target_removal)
+    fixed_false = fixed_false_rows(points, samples, d, args.max_false_removal)
     recommendations = recommendation_rows(points, samples, d, args)
-    shift = shift_rows(points, recommendations, samples, d)
+    shift = shift_rows(points, recommendations, samples, d, args.max_false_removal)
     audit_rows = removal_audit_rows(draws, curves)
     pairs = draws.drop_duplicates("pair_id")
 
@@ -351,7 +384,7 @@ def main() -> None:
     pd.DataFrame(shift).to_csv(f"{out}/shift.csv", index=False)
     audit_rows.to_csv(f"{out}/removal_audit.csv", index=False)
 
-    false_rate, target = pct(args.max_false_removal), pct(args.target_removal)
+    rates, targets = ", ".join(map(pct, args.max_false_removal)), ", ".join(map(pct, args.target_removal))
     audit_table = [
         {
             "variant": r["variant"],
@@ -371,22 +404,25 @@ def main() -> None:
         ),
         "## 1. Summary\n",
         (
-            f"Left: the threshold that removes {target} of the tokens, with its precision and recall. Right: the lowest "
-            f"threshold with at most {false_rate} wrong removals there and at every higher threshold (needs "
-            f"{args.min_judged}+ judged pairs), with what it removes. Compare `-pre` and `-post` rows for the thresholds "
-            "before vs after quality filtering.\n"
+            f"**Fixed removal** ({targets} of tokens): the threshold that removes that share, with its precision and "
+            "recall. Compare `-pre` and `-post` rows for the thresholds before vs after quality filtering.\n"
         ),
-        md_table(summary),
+        md_table(fixed_removal),
+        (
+            f"**Fixed wrong removals** (at most {rates}): the lowest threshold that meets the rate there and at every "
+            f"higher threshold (with {args.min_judged}+ judged pairs above it), with what it removes.\n"
+        ),
+        md_table(fixed_false),
         "## 2. Per-domain recommendation\n",
         (
-            f"Per domain: the lowest threshold with at most {false_rate} wrong removals in that domain. Skip a domain "
+            f"Per domain and rate ({rates}): the lowest threshold that meets the rate in that domain. Skip a domain "
             f"where that removes less than {pct(args.min_removal)} of its tokens.\n"
         ),
-        md_table(recommendations.drop(columns=["domain_code", "threshold_used"]).to_dict("records")),
+        md_table(recommendations.drop(columns=["rate", "domain_code", "threshold_used"]).to_dict("records")),
         "## 3. Data shift (share of tokens)\n",
         (
-            "Before removal, after removing with the per-domain thresholds above (skipped domains untouched), and after "
-            "removing with the single threshold from the summary.\n"
+            "Before removal, and after removal at each rate: with the per-domain thresholds above (skipped domains "
+            "untouched) and with the single threshold from the summary.\n"
         ),
         md_table(shift),
         "## 4. Removal audit\n",

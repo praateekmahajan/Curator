@@ -98,8 +98,8 @@ OUT=/path/to/study/26snap   # one directory per corpus
    The first time, this writes `tiebreak_input/` for the pairs whose two orders disagree. Judge those with
    `judge/think.yaml` into `judged_think/`, then rerun step 6. The report has five sections:
    1. **Summary**, per variant, for all docs and for high+mid:
-      - the threshold that removes 15% of tokens, with its precision and recall;
-      - the lowest threshold with at most 10% wrong removals, with the tokens and docs it removes, its recall, and
+      - the threshold that removes 15% (and 20%) of tokens, with its precision and recall;
+      - the lowest threshold with at most 10% (and 15%) wrong removals, with the tokens and docs it removes, its recall, and
         how often the kept copy is low quality.
 
       The `-pre` rows give the thresholds for dedup before quality filtering.
@@ -110,7 +110,9 @@ OUT=/path/to/study/26snap   # one directory per corpus
    4. **Removal audit**: the measured precision at each audited threshold next to the pooled estimate.
    5. **Judge**: pairs, share resolved, relation types.
 
-   Flags change the targets: `--target-removal`, `--max-false-removal`, `--min-removal`, and `--definition`
+   Each target takes a list, e.g. `--target-removal 0.1 0.15 0.2 --max-false-removal 0.05 0.1 0.15`; the report
+   gets one row per value, and the per-domain verdicts and data shift are given for every false-removal rate.
+   Other flags: `--min-removal` and `--definition`
    (template by default). `curves.csv` has every measure for every definition on a 0.0005 threshold grid.
 7. Write the removal list:
    ```bash

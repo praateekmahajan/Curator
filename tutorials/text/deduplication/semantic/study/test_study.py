@@ -190,11 +190,31 @@ def test_report_end_to_end(tmp_path, monkeypatch) -> None:  # noqa: ANN001
         }
     ).to_parquet(audit / "judged_nothink" / "part.parquet")
 
-    monkeypatch.setattr(sys, "argv", ["step6", "--runs", str(runs), "--audit", str(audit), "--min-judged", "5"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "step6",
+            "--runs",
+            str(runs),
+            "--audit",
+            str(audit),
+            "--min-judged",
+            "5",
+            "--target-removal",
+            "0.1",
+            "0.2",
+            "--max-false-removal",
+            "0.1",
+            "0.2",
+        ],
+    )
     step6_report.main()
     report = (audit / "report.md").read_text()
     for heading in ("## 1. Summary", "## 2. Per-domain", "## 3. Data shift", "## 4. Removal audit", "## 5. Judge"):
         assert heading in report
+    assert "| 20.0% |" in report  # one row per target and rate
+    assert "per-domain, <=20.0%" in report
     assert (audit / "tiebreak_input").exists()
     for name in ("curves", "operating_points", "recommendations", "shift", "removal_audit"):
         assert len(pd.read_csv(audit / f"{name}.csv"))
