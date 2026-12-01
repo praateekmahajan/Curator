@@ -54,6 +54,10 @@ def test_cutoffs_split_characters_and_deciles() -> None:
     cutoffs = compute_cutoffs(score, char_len)
     assert cutoffs["hm_cut"] == np.float32(0.5)
     assert cutoffs["high_cut"] == np.float32(0.8)
+    # token weights: the top doc alone holds half the tokens -> hm_cut is the top score
+    tokens = np.array([1] * 9 + [9])
+    assert compute_cutoffs(score, char_len, tokens)["hm_cut"] == np.float32(0.9)
+    assert compute_cutoffs(score, char_len, tokens)["weighted_by"] == "tokens"
 
     lengths = np.arange(10) * 10
     cutoffs["ldec_edges"] = compute_cutoffs(score, lengths)["ldec_edges"]
@@ -285,6 +289,7 @@ def test_corpus_2snap_read_and_fetch(tmp_path, monkeypatch) -> None:  # noqa: AN
                 {
                     "quality_score": pa.array([0.1 * r for r in range(rows)], pa.float32()),
                     "quality_domain": ["mathematics", "sports", "unknown"][:rows],
+                    "quality_n_tokens": pa.array([10 * (r + 1) for r in range(rows)], pa.int32()),
                     "markdown": [f"{snap}-{r}" * (r + 1) for r in range(rows)],
                     corpus_2snap.EMBEDDING: emb,
                 }
@@ -301,6 +306,7 @@ def test_corpus_2snap_read_and_fetch(tmp_path, monkeypatch) -> None:  # noqa: AN
     assert t["domain"].to_pylist() == [5, 6, 255]  # mathematics, sports, unknown label
     assert t["snapshot"].to_pylist() == [0, 0, 0]
     assert t["char_len"].to_pylist() == [12, 24, 36]
+    assert t["n_tokens"].to_pylist() == [10, 20, 30]
     assert t["embedding"].type.list_size == 4 and t["embedding"][2].as_py() == [2.0] * 4
     assert corpus_2snap.read(new, dims=None)["snapshot"].to_pylist() == [15, 15]
     assert "embedding" not in corpus_2snap.read(new, dims=None).column_names

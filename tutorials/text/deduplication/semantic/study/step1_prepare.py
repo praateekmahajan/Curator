@@ -18,8 +18,9 @@ The corpus adapter (corpus_<name>.py) only reads raw columns: id, domain, qualit
 the embedding. Everything derived is computed here, the same way for every corpus, in two passes:
 
 1. Cutoffs (<out>/cutoffs.json), from a hash sample of the docs (--stats-rate, default 1%):
-     hm_cut      quality score at which the docs above hold HIGH_MID_TOKEN_SHARE (50%) of the characters:
-                 high (top 20% of tokens) + mid (next 30%). Characters stand in for tokens.
+     hm_cut      quality score at which the docs above hold HIGH_MID_TOKEN_SHARE (50%) of the tokens:
+                 high (top 20%) + mid (next 30%). Tokens come from the adapter's optional n_tokens column;
+                 without it characters stand in for tokens.
      high_cut    the same at 20% (recorded, not used)
      qdec_edges  quality-score decile edges (by doc count)
      ldec_edges  char_len decile edges (by doc count)
@@ -67,7 +68,10 @@ class SampleStatsStage(ProcessingStage[FileGroupTask, FileGroupTask]):
 
     def process(self, task: FileGroupTask) -> FileGroupTask:
         corpus = load_corpus(self.corpus)
-        tables = [corpus.read(path, dims=None).select(["id", "score", "char_len"]) for path in task.data]
+        tables = [corpus.read(path, dims=None) for path in task.data]
+        tables = [
+            t.select([c for c in ("id", "score", "char_len", "n_tokens") if c in t.column_names]) for t in tables
+        ]
         table = pa.concat_tables(tables)
         # one file per task: reading back one file per input file (524k for the 26 snapshots) is slow
         out = f"{self.output_path}/stats/{_name(''.join(task.data))}"
@@ -103,10 +107,12 @@ class PrepareStage(ProcessingStage[FileGroupTask, FileGroupTask]):
         )
 
 
-def compute_cutoffs(score: np.ndarray, char_len: np.ndarray) -> dict:
-    """hm/high score cutoffs by character share from the top, and decile edges by doc count."""
+def compute_cutoffs(score: np.ndarray, char_len: np.ndarray, n_tokens: np.ndarray | None = None) -> dict:
+    """hm/high score cutoffs by token share from the top (characters when the corpus has no token counts),
+    and decile edges by doc count."""
+    weight = char_len if n_tokens is None else n_tokens
     order = np.argsort(-score, kind="stable")
-    share = np.cumsum(char_len[order], dtype=np.float64) / char_len.sum()
+    share = np.cumsum(weight[order], dtype=np.float64) / weight.sum()
 
     def cut(top_share: float) -> float:
         return float(score[order][np.searchsorted(share, top_share)])
@@ -118,6 +124,7 @@ def compute_cutoffs(score: np.ndarray, char_len: np.ndarray) -> dict:
         "qdec_edges": np.quantile(score, deciles).tolist(),
         "ldec_edges": np.quantile(char_len, deciles).tolist(),
         "sampled_docs": len(score),
+        "weighted_by": "characters" if n_tokens is None else "tokens",
     }
 
 
@@ -166,7 +173,8 @@ def main() -> None:
         else:
             run(SampleStatsStage(args.corpus, args.out, args.stats_rate), args.files_per_task)
             sample = ds.dataset(f"{args.out}/stats", format="parquet").to_table()
-            cutoffs = compute_cutoffs(sample["score"].to_numpy(), sample["char_len"].to_numpy())
+            n_tokens = sample["n_tokens"].to_numpy() if "n_tokens" in sample.column_names else None
+            cutoffs = compute_cutoffs(sample["score"].to_numpy(), sample["char_len"].to_numpy(), n_tokens)
         with open(f"{args.out}/cutoffs.json", "w") as f:
             json.dump({**cutoffs, "source": args.cutoffs or "computed"}, f, indent=1)
         print(f"cutoffs: hm_cut={cutoffs['hm_cut']:.4f} high_cut={cutoffs['high_cut']:.4f}")

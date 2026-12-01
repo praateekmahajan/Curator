@@ -18,6 +18,7 @@ Source: s3://multimodal-crawl/n5-2013-20-2025-26-deduped-embedded-data-with-clas
 {CC-2013-20,CC-2025-26}/eng_Latn/<hash>.parquet (10,222 files), copied locally with Data Mover to $STUDY_2SNAP_ROOT.
   ft600m_11_13_023135_embedding   first 512 dims of the 600M embedding, unit length, fp16 (what the study uses)
   quality_score, quality_domain   the same classifier as the 26 snapshots (en_261013_octen_embedding_0.6b)
+  quality_n_tokens                its token count: step 1 weights the high/mid cutoffs by it
 Ids are our own, file_idx << 32 | row, over the sorted file list (_curator_dedup_id restarts in every file).
 Snapshots use the 26-snapshot numbering (CC-MAIN-2013-20 = 0, CC-MAIN-2025-26 = 15) so the keep order compares.
 """
@@ -55,7 +56,9 @@ def _file_idx() -> dict[str, int]:
 
 def read(path: str, dims: int | None) -> pa.Table:
     """One source file -> id, domain, score, char_len, snapshot (+ embedding when `dims` is set), same rows."""
-    columns = ["quality_score", "quality_domain", TEXT_FIELD] + ([EMBEDDING] if dims is not None else [])
+    columns = ["quality_score", "quality_domain", "quality_n_tokens", TEXT_FIELD] + (
+        [EMBEDDING] if dims is not None else []
+    )
     table = pq.read_table(path, columns=columns)
     n = table.num_rows
     domain = pd.Categorical(table["quality_domain"].to_pandas(), categories=DOMAINS).codes
@@ -65,6 +68,7 @@ def read(path: str, dims: int | None) -> pa.Table:
         "score": table["quality_score"].to_numpy(zero_copy_only=False).astype(np.float32),
         "char_len": pc.utf8_length(table[TEXT_FIELD]).to_numpy(zero_copy_only=False).astype(np.int32),
         "snapshot": np.full(n, SNAPSHOTS[path.split("/")[-3]], dtype=np.int8),
+        "n_tokens": table["quality_n_tokens"].to_numpy(zero_copy_only=False).astype(np.int32),  # cutoff weights
     }
     if dims is not None:
         values = pc.list_flatten(table[EMBEDDING]).to_numpy(zero_copy_only=False).reshape(n, -1)
