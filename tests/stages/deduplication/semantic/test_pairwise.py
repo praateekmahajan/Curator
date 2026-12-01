@@ -98,6 +98,30 @@ class TestPairwiseCosineSimilarityBatched:
         np.testing.assert_allclose(max_similarity.tolist(), expected_similarity.tolist(), rtol=1e-5, atol=1e-5)
         np.testing.assert_array_equal(max_indices.tolist(), expected_indices.tolist())
 
+    def test_workspace_cap_narrows_batches_without_changing_results(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Very large clusters get fewer query columns per batch, so the N x B workspace stays bounded."""
+        from nemo_curator.stages.deduplication.semantic import pairwise as pairwise_module
+
+        torch.manual_seed(0)
+        rand_arr = torch.randn(300, 16, device="cuda")
+        expected = pairwise_cosine_similarity_batched(rand_arr, batch_size=1024)
+        widths = []
+        real_empty = torch.empty
+
+        def recording_empty(*shape: int, **kwargs: object) -> torch.Tensor:
+            if len(shape) == 1 and isinstance(shape[0], tuple):
+                widths.append(shape[0][1])
+            return real_empty(*shape, **kwargs)
+
+        monkeypatch.setattr(pairwise_module, "MAX_WORKSPACE_ELEMENTS", 300 * 8)
+        monkeypatch.setattr(pairwise_module, "MIN_BATCH_COLUMNS", 4)
+        monkeypatch.setattr(pairwise_module.torch, "empty", recording_empty)
+        capped = pairwise_cosine_similarity_batched(rand_arr, batch_size=1024)
+
+        assert widths == [8]  # 300 rows x 8 columns = the cap
+        np.testing.assert_array_equal(capped[1].tolist(), expected[1].tolist())
+        np.testing.assert_allclose(capped[0].tolist(), expected[0].tolist(), rtol=1e-6, atol=1e-6)
+
     def test_fp16_and_fp32_agree_on_non_tie_neighbor_ids(self) -> None:
         """FP16 and FP32 select the same unique neighbors for a four-row chain.
 
