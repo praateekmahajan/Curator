@@ -70,7 +70,7 @@ class SampleStatsStage(ProcessingStage[FileGroupTask, FileGroupTask]):
         outputs = []
         for path in task.data:
             table = corpus.read(path, dims=None).select(["id", "score", "char_len"])
-            out = f"{self.output_path}/stats/{_name(path)}"
+            out = f"{self.output_path}/stats/{_name(path)}"  # one small file per input file
             os.makedirs(os.path.dirname(out), exist_ok=True)
             pq.write_table(table.filter(hash_sample_mask(table["id"].to_numpy(), self.rate)), out)
             outputs.append(out)
@@ -140,7 +140,9 @@ def main() -> None:
     parser.add_argument(
         "--dims", type=int, default=512, help="Matryoshka prefix of the embedding; the 0.97 audits used 512"
     )
-    parser.add_argument("--files-per-task", type=int, default=50, help="write pass: input files per output file")
+    parser.add_argument(
+        "--files-per-task", type=int, default=50, help="input files per task (one task per file is too slow to schedule)"
+    )
     parser.add_argument("--max-files", type=int, help="evenly spaced subset of the files, for a smoke test")
     args = parser.parse_args()
 
@@ -160,7 +162,7 @@ def main() -> None:
             with open(args.cutoffs) as f:
                 cutoffs = json.load(f)
         else:
-            run(SampleStatsStage(args.corpus, args.out, args.stats_rate))
+            run(SampleStatsStage(args.corpus, args.out, args.stats_rate), args.files_per_task)
             sample = ds.dataset(f"{args.out}/stats", format="parquet").to_table()
             cutoffs = compute_cutoffs(sample["score"].to_numpy(), sample["char_len"].to_numpy())
         with open(f"{args.out}/cutoffs.json", "w") as f:
