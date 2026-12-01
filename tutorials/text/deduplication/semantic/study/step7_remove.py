@@ -26,7 +26,7 @@ import glob
 from study import VARIANTS
 
 from nemo_curator.backends.xenna import XennaExecutor
-from nemo_curator.core.client import RayClient
+from nemo_curator.core.client import SlurmRayClient
 from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.deduplication.semantic.identify_duplicates import IdentifyDuplicatesStage, count_unique_ids
 from nemo_curator.stages.file_partitioning import FilePartitioningStage
@@ -51,7 +51,7 @@ def main() -> None:
         ],
     )
 
-    client = RayClient()
+    client = SlurmRayClient()  # one node, or every node of the srun step
     client.start()
     try:
         pipeline.run(XennaExecutor())

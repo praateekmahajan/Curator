@@ -12,22 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Step 3: a uniform doc sample of one variant, with each doc's best match.
+"""Step 3: one small table per variant that steps 4 and 6 work from.
 
-Takes the same ~`rate` of ids (study.hash_sample_filter) from the step 1 input and from the variant's
-pairwise_results, then keeps, per doc, the row with the highest cosine (with probes a doc is scored in up to
-n_probes clusters; Curator's IdentifyDuplicates also counts it once).
+Why: step 2 writes one row per doc per probe cluster (~20B rows for all 26 snapshots). Removal shares and audit
+draws only need a random sample of docs, so this step takes the same ~0.1% of docs from the input and from the
+variant's pairwise results. The docs are picked by hashing the id (study.hash_sample_filter), so a sampled doc
+keeps all its rows and every variant samples the same docs.
 
-Writes <runs>/<variant>/sample.parquet:
+For each sampled doc the table says what dedup would do to it:
   id, domain, hm, char_len   from the input
-  score                      cosine to the most similar doc that ranks ahead of it (NaN: none in its clusters)
-  max_id                     that doc: the one kept if this doc is removed
-  keeper_hm                  hm of max_id (pre-filter variants can keep a low-quality copy)
+  score                      cosine to its most similar doc that ranks ahead of it in the keep order
+                             (the best over its probe clusters; NaN if it ranks first everywhere)
+  max_id                     that doc: the copy that is kept if this doc is removed
+  keeper_hm                  quality of the kept copy (a pre-filter variant can keep a low-quality copy)
 
-A doc is removed at threshold t iff score >= t, so this one table gives removal at every threshold (step 6)
-and the pairs to judge (step 4). Docs with a missing domain (255) are dropped, since no per-domain run sees them.
+A doc is removed at threshold t iff score >= t. So the share removed at any t is a filter on this table
+(step 6), and the pairs to judge are (id, max_id) rows of it (step 4). Docs with a missing domain (255) are
+left out, since no per-domain run sees them.
 
-    python step3_sample.py --input $OUT/26snap/input --runs $OUT/26snap/runs --variant global-post
+Writes <runs>/<variant>/sample.parquet.
+
+    python step3_sample.py --input $OUT/input --runs $OUT/runs --variant global-post
 """
 
 import argparse

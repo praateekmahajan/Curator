@@ -21,9 +21,10 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from corpus_26snap import _read_rows, decode_rank_key
+from step1_prepare import add_derived, compute_cutoffs
 from step4_audit_pairs import draw, truncate
 from step6_report import correct, pooled_rows, resolve, wilson
-from study import BAND_EDGES, band_of, hash_sample_filter
+from study import BAND_EDGES, band_of, hash_sample_filter, hash_sample_mask
 
 
 def test_hash_sample_is_stable_and_about_the_rate() -> None:
@@ -32,6 +33,7 @@ def test_hash_sample_is_stable_and_about_the_rate() -> None:
     kept = ds.dataset(table).to_table(filter=hash_sample_filter(0.1))["id"].to_numpy()
     expected = ids[(((ids * np.int64(-7046029254386353131)) >> 32) & 0xFFFFFFFF) < int(0.1 * 2**32)]
     np.testing.assert_array_equal(kept, expected)
+    np.testing.assert_array_equal(ids[hash_sample_mask(ids, 0.1)], expected)
     assert 0.095 < len(kept) / len(ids) < 0.105
 
 
@@ -43,6 +45,22 @@ def test_decode_rank_key() -> None:
         "ldec": 3,
         "qdec": 7,
     }
+
+
+def test_cutoffs_split_characters_and_deciles() -> None:
+    # 10 docs, scores 0.0..0.9; the 4 best hold 400 of 1000 chars, the 5 best 500 -> hm_cut is the 5th best (0.5)
+    score = np.arange(10, dtype=np.float32) / 10
+    char_len = np.full(10, 100)
+    cutoffs = compute_cutoffs(score, char_len)
+    assert cutoffs["hm_cut"] == np.float32(0.5)
+    assert cutoffs["high_cut"] == np.float32(0.8)
+
+    lengths = np.arange(10) * 10
+    cutoffs["ldec_edges"] = compute_cutoffs(score, lengths)["ldec_edges"]
+    table = add_derived(pa.table({"score": score, "char_len": lengths}), cutoffs)
+    assert table["hm"].to_pylist() == [0] * 5 + [1] * 5
+    assert table["qdec"].to_pylist() == list(range(10))
+    assert table["ldec"].to_pylist() == list(range(10))
 
 
 def test_band_of() -> None:
@@ -76,6 +94,9 @@ def test_resolve_and_correct() -> None:
     assert correct(types, len_1, len_2, "strict").tolist() == [True, False, False, False]
     assert correct(types, len_1, len_2, "template").tolist() == [True, True, False, False]
     assert correct(types, len_1, len_2, "lenient").tolist() == [True, True, True, False]
+    revision = pd.Series(["revision", "subset"])
+    assert correct(revision, pd.Series([9, 50]), pd.Series([1, 10]), "lenient").tolist() == [False, False]
+    assert correct(revision, pd.Series([9, 50]), pd.Series([1, 10]), "very_lenient").tolist() == [True, False]
 
 
 def test_pooled_precision_is_weighted_by_band() -> None:

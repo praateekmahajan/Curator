@@ -50,7 +50,12 @@ DEFINITIONS = {
     "strict": {"exact", "near_exact"},
     "template": {"exact", "near_exact", "template"},
     "lenient": {"exact", "near_exact", "template", "subset"},
+    "very_lenient": {"exact", "near_exact", "template", "subset", "revision"},
 }
+
+# Quality buckets, as in the 26-snapshot analysis: high = top 20% of tokens by quality score, mid = next 30%.
+# Step 1 computes the score cutoffs per corpus; characters stand in for tokens.
+HIGH_MID_TOKEN_SHARE = 0.5
 
 _GOLDEN = -7046029254386353131  # 0x9E3779B97F4A7C15 as int64 (Fibonacci hashing)
 
@@ -63,6 +68,13 @@ def hash_sample_filter(rate: float, field: str = "id") -> pc.Expression:
     mixed = pc.multiply(pc.field(field), _GOLDEN)  # wraps on overflow
     bucket = pc.bit_wise_and(pc.shift_right(mixed, 32), 0xFFFFFFFF)
     return pc.less(bucket, int(rate * 2**32))
+
+
+def hash_sample_mask(ids: np.ndarray, rate: float) -> np.ndarray:
+    """numpy twin of hash_sample_filter: the same ids for the same rate."""
+    with np.errstate(over="ignore"):
+        mixed = ids.astype(np.int64) * np.int64(_GOLDEN)
+    return ((mixed >> 32) & 0xFFFFFFFF) < int(rate * 2**32)
 
 
 def band_of(score: np.ndarray) -> np.ndarray:

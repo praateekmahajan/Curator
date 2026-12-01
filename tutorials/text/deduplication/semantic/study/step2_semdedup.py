@@ -38,7 +38,7 @@ import numpy as np
 import pyarrow.dataset as ds
 from study import DOMAINS, VARIANTS
 
-from nemo_curator.core.client import RayClient
+from nemo_curator.core.client import SlurmRayClient
 from nemo_curator.stages.deduplication.semantic.ranking import RankingStrategy
 from nemo_curator.stages.deduplication.semantic.workflow import SemanticDeduplicationWorkflow
 
@@ -77,7 +77,7 @@ def main() -> None:
             (f"{args.out}/{args.variant}/domain={d}", math.ceil(args.k * counts[d] / counts.sum()), d) for d in domains
         ]
 
-    client = RayClient()
+    client = SlurmRayClient()  # one node, or every node of the srun step
     client.start()
     try:
         for output_path, n_clusters, domain in runs:

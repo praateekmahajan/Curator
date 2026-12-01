@@ -14,52 +14,88 @@
 
 """Step 1: write one corpus's embeddings + metadata as SemDedup input.
 
-The corpus adapter (corpus_<name>.py) turns each of its embedding files into the input schema (README, "Input
-schema"). This step only runs it over the files with Curator and writes the rows split by quality:
+The corpus adapter (corpus_<name>.py) only reads raw columns: id, domain, quality score, char_len, snapshot and
+the embedding. Everything derived is computed here, the same way for every corpus, in two passes:
 
-    <out>/hm=0/<name>.parquet   low quality
-    <out>/hm=1/<name>.parquet   high+mid
+1. Cutoffs (<out>/cutoffs.json), from a hash sample of the docs (--stats-rate, default 1%):
+     hm_cut      quality score at which the docs above hold HIGH_MID_TOKEN_SHARE (50%) of the characters:
+                 high (top 20% of tokens) + mid (next 30%). Characters stand in for tokens.
+     high_cut    the same at 20% (recorded, not used)
+     qdec_edges  quality-score decile edges (by doc count)
+     ldec_edges  char_len decile edges (by doc count)
+   Skip it with --cutoffs <file> to reuse another corpus's cutoffs.
+2. Write: adds hm (score >= hm_cut), qdec and ldec (0..9) and writes the rows split by quality:
+     <out>/input/hm=0/<name>.parquet   low quality
+     <out>/input/hm=1/<name>.parquet   high+mid
+   so the pre-filter variants read <out>/input and the post-filter ones <out>/input/hm=1.
 
-so the pre-filter variants read <out> and the post-filter ones <out>/hm=1.
-
-    python step1_prepare.py --corpus 26snap --out $OUT/26snap/input
-    python step1_prepare.py --corpus 26snap --out $OUT/smoke/input --max-files 20
+    python step1_prepare.py --corpus 26snap --out $OUT
+    python step1_prepare.py --corpus 2snap --out $OUT2 --cutoffs $OUT/cutoffs.json   # reuse 26-snapshot cutoffs
 """
 
 import argparse
 import hashlib
+import json
 import os
 
+import numpy as np
+import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.dataset as ds
 import pyarrow.parquet as pq
-from study import load_corpus
+from study import HIGH_MID_TOKEN_SHARE, hash_sample_mask, load_corpus
 
 from nemo_curator.backends.xenna import XennaExecutor
-from nemo_curator.core.client import RayClient
+from nemo_curator.core.client import SlurmRayClient
 from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.stages.file_partitioning import FilePartitioningStage
 from nemo_curator.tasks import FileGroupTask
 
 
-class PrepareStage(ProcessingStage[FileGroupTask, FileGroupTask]):
-    name = "prepare_semdedup_input"
+def _name(path: str) -> str:
+    return hashlib.sha1(path.encode()).hexdigest()[:16] + ".parquet"  # noqa: S324
 
-    def __init__(self, corpus: str, output_path: str, dims: int):
-        self.corpus = corpus
-        self.output_path = output_path
-        self.dims = dims
+
+class SampleStatsStage(ProcessingStage[FileGroupTask, FileGroupTask]):
+    """Pass 1: the hash-sampled score and char_len of each file, to <out>/stats/."""
+
+    name = "sample_stats"
+
+    def __init__(self, corpus: str, output_path: str, rate: float):
+        self.corpus, self.output_path, self.rate = corpus, output_path, rate
 
     def process(self, task: FileGroupTask) -> FileGroupTask:
         corpus = load_corpus(self.corpus)
         outputs = []
         for path in task.data:
-            table = corpus.prepare(path, self.dims)
-            name = hashlib.sha1(path.encode()).hexdigest()[:16] + ".parquet"  # noqa: S324
+            table = corpus.read(path, dims=None).select(["id", "score", "char_len"])
+            out = f"{self.output_path}/stats/{_name(path)}"
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            pq.write_table(table.filter(hash_sample_mask(table["id"].to_numpy(), self.rate)), out)
+            outputs.append(out)
+        return FileGroupTask(
+            dataset_name=task.dataset_name, data=outputs, _metadata=task._metadata, _stage_perf=task._stage_perf
+        )
+
+
+class PrepareStage(ProcessingStage[FileGroupTask, FileGroupTask]):
+    """Pass 2: raw columns + embedding -> the input schema (README), split into input/hm=0/ and input/hm=1/."""
+
+    name = "prepare_semdedup_input"
+
+    def __init__(self, corpus: str, output_path: str, dims: int, cutoffs: dict):
+        self.corpus, self.output_path, self.dims, self.cutoffs = corpus, output_path, dims, cutoffs
+
+    def process(self, task: FileGroupTask) -> FileGroupTask:
+        corpus = load_corpus(self.corpus)
+        outputs = []
+        for path in task.data:
+            table = add_derived(corpus.read(path, self.dims), self.cutoffs)
             for hm in (0, 1):
                 part = table.filter(pc.equal(table["hm"], hm))
                 if part.num_rows:
-                    out = f"{self.output_path}/hm={hm}/{name}"
+                    out = f"{self.output_path}/input/hm={hm}/{_name(path)}"
                     os.makedirs(os.path.dirname(out), exist_ok=True)
                     pq.write_table(part, out)
                     outputs.append(out)
@@ -68,10 +104,39 @@ class PrepareStage(ProcessingStage[FileGroupTask, FileGroupTask]):
         )
 
 
+def compute_cutoffs(score: np.ndarray, char_len: np.ndarray) -> dict:
+    """hm/high score cutoffs by character share from the top, and decile edges by doc count."""
+    order = np.argsort(-score, kind="stable")
+    share = np.cumsum(char_len[order], dtype=np.float64) / char_len.sum()
+
+    def cut(top_share: float) -> float:
+        return float(score[order][np.searchsorted(share, top_share)])
+
+    deciles = np.arange(1, 10) / 10
+    return {
+        "hm_cut": cut(HIGH_MID_TOKEN_SHARE),
+        "high_cut": cut(0.2),
+        "qdec_edges": np.quantile(score, deciles).tolist(),
+        "ldec_edges": np.quantile(char_len, deciles).tolist(),
+        "sampled_docs": len(score),
+    }
+
+
+def add_derived(table: pa.Table, cutoffs: dict) -> pa.Table:
+    score, char_len = table["score"].to_numpy(), table["char_len"].to_numpy()
+    return (
+        table.append_column("hm", pa.array((score >= cutoffs["hm_cut"]).astype(np.int8)))
+        .append_column("qdec", pa.array(np.searchsorted(cutoffs["qdec_edges"], score).astype(np.int8)))
+        .append_column("ldec", pa.array(np.searchsorted(cutoffs["ldec_edges"], char_len).astype(np.int8)))
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--corpus", required=True, help="adapter name: corpus_<name>.py")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--cutoffs", help="reuse this cutoffs.json instead of computing one")
+    parser.add_argument("--stats-rate", type=float, default=0.01, help="share of docs sampled for the cutoffs")
     parser.add_argument(
         "--dims", type=int, default=512, help="Matryoshka prefix of the embedding; the 0.97 audits used 512"
     )
@@ -82,17 +147,26 @@ def main() -> None:
     if args.max_files:
         files = files[:: max(len(files) // args.max_files, 1)][: args.max_files]
 
-    pipeline = Pipeline(
-        name="prepare_semdedup_input",
-        stages=[
-            FilePartitioningStage(file_paths=files, files_per_partition=1),
-            PrepareStage(args.corpus, args.out, args.dims),
-        ],
-    )
-    client = RayClient()
+    def run(stage: ProcessingStage) -> None:
+        Pipeline(name=stage.name, stages=[FilePartitioningStage(file_paths=files, files_per_partition=1), stage]).run(
+            XennaExecutor()
+        )
+
+    os.makedirs(args.out, exist_ok=True)
+    client = SlurmRayClient()
     client.start()
     try:
-        pipeline.run(XennaExecutor())
+        if args.cutoffs:
+            with open(args.cutoffs) as f:
+                cutoffs = json.load(f)
+        else:
+            run(SampleStatsStage(args.corpus, args.out, args.stats_rate))
+            sample = ds.dataset(f"{args.out}/stats", format="parquet").to_table()
+            cutoffs = compute_cutoffs(sample["score"].to_numpy(), sample["char_len"].to_numpy())
+        with open(f"{args.out}/cutoffs.json", "w") as f:
+            json.dump({**cutoffs, "source": args.cutoffs or "computed"}, f, indent=1)
+        print(f"cutoffs: hm_cut={cutoffs['hm_cut']:.4f} high_cut={cutoffs['high_cut']:.4f}")
+        run(PrepareStage(args.corpus, args.out, args.dims, cutoffs))
     finally:
         client.stop()
 

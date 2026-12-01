@@ -20,20 +20,24 @@ two orders agree, else unresolved. Unresolved and `unsure` pairs are left out of
 A removal is correct under (study.DEFINITIONS):
   strict     exact, near_exact
   template   + template
-  lenient    + subset, when the removed doc is not longer than the kept one
+  lenient        + subset, when the removed doc is not longer than the kept one
+  very_lenient   + revision
 
-Pooled audit (<audit_dir> = <out>/pooled): per variant, and per variant x domain, at every band edge t:
-  removed_docs, removed_chars   share of high+mid docs / characters with score >= t (step 3 sample)
+Every result is reported for quality = all, hm (high+mid) and low (pre-filter variants only).
+
+Pooled audit (<audit_dir> = <out>/pooled): per variant x quality, and per variant x quality x domain, at every
+band edge t:
+  removed_docs, removed_chars   share of docs / characters with score >= t (step 3 sample)
   keeper_low                    share of those removals whose kept doc is low quality (pre-filter only)
   precision_<def>, n            weighted by the pooled draw weights over bands >= t
   -> <audit_dir>/precision.csv. Pick the threshold here.
-Removal audit (<audit_dir> = <out>/removed-<t>): per variant, precision with a Wilson 95% interval.
+Removal audit (<audit_dir> = <out>/removed-<t>): per variant x quality, precision with a Wilson 95% interval.
   -> <audit_dir>/precision.csv
 
 When some pairs still need the tie-break, they are written to <audit_dir>/tiebreak_input/ (judge them with
 judge/think.yaml into <audit_dir>/judged_think/ and rerun this step).
 
-    python step6_report.py --runs $OUT/26snap/runs --audit-dir $OUT/26snap/audit/pooled
+    python step6_report.py --runs $OUT/runs --audit-dir $OUT/audit/pooled
 """
 
 import argparse
@@ -54,7 +58,7 @@ def resolve(judged: pd.DataFrame) -> pd.Series:
 
 def correct(types: pd.Series, len_1: pd.Series, len_2: pd.Series, definition: str) -> pd.Series:
     ok = types.isin(DEFINITIONS[definition])
-    if definition == "lenient":  # a subset only counts when the shorter doc is the one removed
+    if "subset" in DEFINITIONS[definition]:  # a subset only counts when the shorter doc is the one removed
         ok &= (types != "subset") | (len_1 <= len_2)
     return ok
 
@@ -96,16 +100,18 @@ def labels(audit_dir: str) -> pd.DataFrame:
     return out
 
 
+QUALITY = {"all": None, "hm": 1, "low": 0}
+
+
 def pooled_rows(draws: pd.DataFrame, sample: pd.DataFrame) -> list[dict]:
-    hm = sample[sample["hm"] == 1]
     rows = []
     for i, t in enumerate(BAND_EDGES):
-        removed = hm["score"] >= t
+        removed = sample["score"] >= t
         row = {
             "threshold": t,
             "removed_docs": removed.mean(),
-            "removed_chars": hm.loc[removed, "char_len"].sum() / hm["char_len"].sum(),
-            "keeper_low": (hm.loc[removed, "keeper_hm"] == 0).mean(),
+            "removed_chars": sample.loc[removed, "char_len"].sum() / sample["char_len"].sum(),
+            "keeper_low": (sample.loc[removed, "keeper_hm"] == 0).mean(),
         }
         above = draws[(draws["band"] >= i) & draws["type"].notna() & (draws["type"] != "unsure")]
         row["n"] = len(above)
@@ -116,6 +122,16 @@ def pooled_rows(draws: pd.DataFrame, sample: pd.DataFrame) -> list[dict]:
     return rows
 
 
+def quality_slices(draws: pd.DataFrame) -> list[tuple[str, str, pd.DataFrame]]:
+    """(variant, quality, draws) for quality all/hm/low; post-filter variants have no low-quality docs."""
+    return [
+        (variant, quality, group if hm is None else group[group["hm"] == hm])
+        for variant, group in draws.groupby("variant")
+        for quality, hm in QUALITY.items()
+        if not (hm == 0 and variant.endswith("-post"))
+    ]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runs", required=True, help="step 2 --out (holds <variant>/sample.parquet)")
@@ -124,15 +140,21 @@ def main() -> None:
 
     draws = pd.read_parquet(f"{args.audit_dir}/draws.parquet").merge(labels(args.audit_dir), on="pair_id")
     rows = []
-    for variant, group in draws.groupby("variant"):
-        if os.path.basename(args.audit_dir.rstrip("/")) == "pooled":
+    pooled = os.path.basename(args.audit_dir.rstrip("/")) == "pooled"
+    for variant, quality, group in quality_slices(draws):
+        if pooled:
             sample = pd.read_parquet(f"{args.runs}/{variant}/sample.parquet")
+            if QUALITY[quality] is not None:
+                sample = sample[sample["hm"] == QUALITY[quality]]
             for domain, cell in [("all", group), *group.groupby("domain")]:
                 cell_sample = sample if domain == "all" else sample[sample["domain"] == domain]
-                rows += [{"variant": variant, "domain": domain, **r} for r in pooled_rows(cell, cell_sample)]
+                rows += [
+                    {"variant": variant, "quality": quality, "domain": domain, **r}
+                    for r in pooled_rows(cell, cell_sample)
+                ]
         else:
             judged = group[group["type"].notna() & (group["type"] != "unsure")]
-            row = {"variant": variant, "n": len(judged)}
+            row = {"variant": variant, "quality": quality, "n": len(judged)}
             for definition in DEFINITIONS:
                 k = correct(judged["type"], judged["len_1"], judged["len_2"], definition).sum()
                 low, high = wilson(k, len(judged))
