@@ -407,7 +407,7 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
         logger.info(f"Random state: {self.random_state}")
         logger.info("=" * 60)
 
-    def run(
+    def run(  # noqa: C901, PLR0915
         self, kmeans_executor: BaseExecutor | None = None, pairwise_executor: BaseExecutor | None = None
     ) -> WorkflowRunResult:
         """

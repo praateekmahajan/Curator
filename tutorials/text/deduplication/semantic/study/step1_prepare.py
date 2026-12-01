@@ -58,7 +58,7 @@ def _name(path: str) -> str:
 
 
 class SampleStatsStage(ProcessingStage[FileGroupTask, FileGroupTask]):
-    """Pass 1: the hash-sampled score and char_len of each file, to <out>/stats/."""
+    """Pass 1: the hash-sampled score and char_len of a task's files, one file per task in <out>/stats/."""
 
     name = "sample_stats"
 
@@ -67,15 +67,14 @@ class SampleStatsStage(ProcessingStage[FileGroupTask, FileGroupTask]):
 
     def process(self, task: FileGroupTask) -> FileGroupTask:
         corpus = load_corpus(self.corpus)
-        outputs = []
-        for path in task.data:
-            table = corpus.read(path, dims=None).select(["id", "score", "char_len"])
-            out = f"{self.output_path}/stats/{_name(path)}"  # one small file per input file
-            os.makedirs(os.path.dirname(out), exist_ok=True)
-            pq.write_table(table.filter(hash_sample_mask(table["id"].to_numpy(), self.rate)), out)
-            outputs.append(out)
+        tables = [corpus.read(path, dims=None).select(["id", "score", "char_len"]) for path in task.data]
+        table = pa.concat_tables(tables)
+        # one file per task: reading back one file per input file (524k for the 26 snapshots) is slow
+        out = f"{self.output_path}/stats/{_name(''.join(task.data))}"
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        pq.write_table(table.filter(hash_sample_mask(table["id"].to_numpy(), self.rate)), out)
         return FileGroupTask(
-            dataset_name=task.dataset_name, data=outputs, _metadata=task._metadata, _stage_perf=task._stage_perf
+            dataset_name=task.dataset_name, data=[out], _metadata=task._metadata, _stage_perf=task._stage_perf
         )
 
 
