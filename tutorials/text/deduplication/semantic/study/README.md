@@ -158,7 +158,9 @@ and 4. Nothing else changes.
 
 ```python
 def embedding_files() -> list[str]: ...  # the files step 1 maps over
-def read(path: str, dims: int | None) -> pyarrow.Table: ...  # one file -> the adapter columns; no embedding if dims is None
+def read(
+    path: str, dims: int | None
+) -> pyarrow.Table: ...  # one file -> the adapter columns; no embedding if dims is None
 def fetch_texts(ids: numpy.ndarray) -> pandas.DataFrame: ...  # columns id, text (the field that was embedded)
 ```
 

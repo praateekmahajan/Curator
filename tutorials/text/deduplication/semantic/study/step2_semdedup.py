@@ -25,6 +25,9 @@ No threshold is applied here (eps=None). pairwise_results holds, for every doc, 
 ahead of it (max_id, cosine_sim_score). Steps 3-6 read removal at any threshold from it; step 7 applies the
 chosen one.
 
+Run k-means and pairwise as separate jobs to size the pairwise job (see pairwise_plan):
+    --stages kmeans    then    --stages plan    then    --stages pairwise   (resumes: skips finished clusters)
+
 Keep order, first = kept: longer length decile, newer snapshot, higher quality decile, longer doc, lower id.
 
     python step2_semdedup.py --input $OUT/input --out $OUT/runs --variant global-post
@@ -61,6 +64,27 @@ def docs_under(paths: list[str]) -> int:
     )
 
 
+def pairwise_plan(run_dir: str, gpu_seconds_per_pair: float, gpus_per_node: int = 4) -> str:
+    """Pairwise cost from the KMeans output: rows per cluster (probe copies included) from the Parquet footers.
+
+    A cluster of n rows costs ~ c * n^2 GPU-seconds and runs on one GPU, largest first. With G GPUs the run takes
+    ~ max(largest, total / G); above G = total / largest, extra GPUs only sit idle at the end.
+    """
+    rows = [
+        sum(pq.ParquetFile(f).metadata.num_rows for f in glob.glob(f"{d}/*.parquet"))
+        for d in glob.glob(f"{run_dir}/kmeans_results/centroid=*")
+    ]
+    cost = [gpu_seconds_per_pair * n * n for n in rows]
+    total, largest = sum(cost), max(cost)
+    useful = total / largest
+    return (
+        f"{run_dir}: {len(rows)} clusters, {sum(rows):,} rows (incl. probe copies), largest {max(rows):,}; "
+        f"pairwise ~{total / 3600:.1f} GPU-h, largest cluster ~{largest / 60:.0f} min on one GPU; "
+        f"no idle tail up to ~{useful:.0f} GPUs ({useful / gpus_per_node:.1f} nodes), "
+        f"then ~{largest / 60:.0f} min wall"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--input", required=True, help="step 1 output")
@@ -69,6 +93,15 @@ def main() -> None:
     parser.add_argument("--domain", type=int, help="domain code (index into study.DOMAINS); default: all, one by one")
     parser.add_argument("--k", type=int, help="clusters for the global run (default: 2000 pre-, 1000 post-filter)")
     parser.add_argument("--n-probes", type=int, default=3)
+    parser.add_argument(
+        "--stages",
+        default="all",
+        choices=["all", "kmeans", "pairwise", "plan"],
+        help="kmeans only (then plan the pairwise job), pairwise only (resumes), or plan: print the pairwise cost",
+    )
+    parser.add_argument(
+        "--gpu-seconds-per-pair", type=float, default=1.7e-12, help="pairwise cost model for --stages plan"
+    )
     args = parser.parse_args()
 
     scope, quality = args.variant.split("-")
@@ -86,6 +119,11 @@ def main() -> None:
             if (dirs := domain_dirs(buckets, d))
         ]
 
+    if args.stages == "plan":
+        for output_path, _, _ in runs:
+            print(pairwise_plan(output_path, args.gpu_seconds_per_pair))
+        return
+
     client = SlurmRayClient()  # one node, or every node of the srun step
     client.start()
     try:
@@ -102,6 +140,7 @@ def main() -> None:
                 which_to_keep=None,
                 n_probes=args.n_probes,
                 eps=None,
+                stages=args.stages,
             ).run()
     finally:
         client.stop()

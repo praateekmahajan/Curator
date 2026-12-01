@@ -185,3 +185,32 @@ class TestSemanticDeduplicationWorkflow:
             )
             # Check row count
             assert len(df) == expected_rows, f"{description}: Expected {expected_rows} rows, got {len(df)}"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("stages", "expected"),
+    [("all", ["setup", "kmeans", "pairwise"]), ("kmeans", ["setup", "kmeans"]), ("pairwise", ["pairwise"])],
+)
+def test_stages_run_only_the_requested_parts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stages: str, expected: list[str]
+) -> None:
+    from nemo_curator.backends.ray_actor_pool import RayActorPoolExecutor
+
+    calls = []
+    workflow = SemanticDeduplicationWorkflow(
+        input_path=str(tmp_path), output_path=str(tmp_path / "out"), n_clusters=2, stages=stages
+    )
+    monkeypatch.setattr(workflow, "_setup_directories", lambda: calls.append("setup"))
+    monkeypatch.setattr(workflow, "_run_kmeans_stage", lambda _: calls.append("kmeans") or [])
+    monkeypatch.setattr(workflow, "_run_pairwise_stage", lambda _: calls.append("pairwise") or [])
+    workflow.run(kmeans_executor=RayActorPoolExecutor(), pairwise_executor=object())
+    assert calls == expected
+
+
+@pytest.mark.gpu
+def test_stages_is_validated() -> None:
+    workflow = SemanticDeduplicationWorkflow(input_path="in", output_path="out", n_clusters=2, stages="pairwise")
+    assert workflow.stages == "pairwise"
+    with pytest.raises(ValueError, match="stages must be"):
+        SemanticDeduplicationWorkflow(input_path="in", output_path="out", n_clusters=2, stages="both")

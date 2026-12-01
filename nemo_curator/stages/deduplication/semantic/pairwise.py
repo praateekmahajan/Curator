@@ -506,6 +506,8 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
     random_seed: int = 42
     compute_dtype: PairwiseComputeDtype = "float32"
     n_probes: int = 1
+    # Skip clusters whose output already exists (resume an interrupted run)
+    resume: bool = False
 
     def __post_init__(self):
         """Initialize parent class after dataclass initialization."""
@@ -541,6 +543,7 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
             ClusterWiseFilePartitioningStage(
                 input_path=self.input_path,
                 storage_options=self.read_kwargs.get("storage_options") if self.read_kwargs else None,
+                done_path=self.output_path if self.resume else None,
             ),
             PairwiseCosineSimilarityStage(
                 id_field=self.id_field,

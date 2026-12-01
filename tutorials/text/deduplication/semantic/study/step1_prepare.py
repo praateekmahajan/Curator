@@ -141,7 +141,10 @@ def main() -> None:
         "--dims", type=int, default=512, help="Matryoshka prefix of the embedding; the 0.97 audits used 512"
     )
     parser.add_argument(
-        "--files-per-task", type=int, default=50, help="input files per task (one task per file is too slow to schedule)"
+        "--files-per-task",
+        type=int,
+        default=50,
+        help="input files per task (one task per file is too slow to schedule)",
     )
     parser.add_argument("--max-files", type=int, help="evenly spaced subset of the files, for a smoke test")
     args = parser.parse_args()
