@@ -259,3 +259,16 @@ def test_report_end_to_end(tmp_path, monkeypatch) -> None:  # noqa: ANN001
         assert len(pd.read_csv(audit / f"{name}.csv"))
     confirmation = pd.read_csv(audit / "confirmation.csv")
     assert set(confirmation["domain"].astype(str)) == {"0", "1", "2"}  # per-domain draws reported per domain
+
+
+def test_fetch_texts_maps_ids_to_rows_of_their_source_file(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    import corpus_26snap
+
+    paths = {}
+    for file_idx in (7, 9):
+        paths[file_idx] = str(tmp_path / f"{file_idx}.parquet")
+        pq.write_table(pa.table({"markdown": [f"f{file_idx}r{i}" for i in range(20)]}), paths[file_idx])
+    monkeypatch.setattr(corpus_26snap, "_manifest", lambda: pd.Series(paths))
+    ids = np.array([(9 << 32) | 3, (7 << 32) | 15, (9 << 32) | 3], dtype=np.int64)
+    texts = corpus_26snap.fetch_texts(ids).set_index("id")["text"]
+    assert texts.to_dict() == {(7 << 32) | 15: "f7r15", (9 << 32) | 3: "f9r3"}

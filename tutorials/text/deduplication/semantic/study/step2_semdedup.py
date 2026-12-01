@@ -15,11 +15,11 @@
 """Step 2: Curator SemDedup (k-means + pairwise) for one variant.
 
   global-pre    all docs                          n_clusters = k (default 2000)
-  global-post   high+mid docs (<input>/hm=1)      n_clusters = k (default 1000: high+mid is ~1/4 of the docs)
+  global-post   high+mid docs (<input>/high_mid) n_clusters = k (default 1000: high+mid is ~1/4 of the docs)
   domain-pre    one run per domain, all docs      n_clusters = ceil(k * docs in domain / docs in variant)
   domain-post   one run per domain, high+mid      same rule, so a domain run has its global run's mean cluster size
 
-Writes <out>/<variant>[/domain=<d>]/{kmeans_results,pairwise_results}.
+Writes <out>/<variant>[/domain_<d>]/{kmeans_results,pairwise_results}.
 
 No threshold is applied here (eps=None). pairwise_results holds, for every doc, its most similar doc that ranks
 ahead of it (max_id, cosine_sim_score). Steps 3-6 read removal at any threshold from it; step 7 applies the
@@ -32,11 +32,12 @@ Keep order, first = kept: longer length decile, newer snapshot, higher quality d
 """
 
 import argparse
+import glob
 import math
+import os
 
-import numpy as np
-import pyarrow.dataset as ds
-from study import DOMAINS, VARIANTS
+import pyarrow.parquet as pq
+from study import DOMAINS, QUALITY_DIRS, VARIANTS
 
 from nemo_curator.core.client import SlurmRayClient
 from nemo_curator.stages.deduplication.semantic.ranking import RankingStrategy
@@ -48,12 +49,16 @@ RANKING = RankingStrategy.metadata_based(
 )
 
 
-def domain_counts(path: str) -> np.ndarray:
-    """Docs per domain code (0..255) under `path`."""
-    counts = np.zeros(256, dtype=np.int64)
-    for batch in ds.dataset(path, format="parquet").to_batches(columns=["domain"]):
-        counts += np.bincount(batch["domain"].to_numpy(), minlength=256)
-    return counts
+def domain_dirs(qualities: list[str], domain: int) -> list[str]:
+    """The step 1 input directories of one domain (only those that exist)."""
+    return [d for d in (f"{q}/domain_{domain}" for q in qualities) if os.path.isdir(d)]
+
+
+def docs_under(paths: list[str]) -> int:
+    """Rows in every Parquet file under `paths`, from the footers."""
+    return sum(
+        pq.ParquetFile(f).metadata.num_rows for p in paths for f in glob.glob(f"{p}/**/*.parquet", recursive=True)
+    )
 
 
 def main() -> None:
@@ -67,19 +72,24 @@ def main() -> None:
     args = parser.parse_args()
 
     scope, quality = args.variant.split("-")
-    input_path = args.input if quality == "pre" else f"{args.input}/hm=1"
+    buckets = [f"{args.input}/{q}" for q in (QUALITY_DIRS.values() if quality == "pre" else [QUALITY_DIRS[1]])]
 
     k = args.k or (2000 if quality == "pre" else 1000)
-    runs = [(f"{args.out}/{args.variant}", k, None)]
+    # a global run reads its buckets recursively; a per-domain run reads its domain_<d> directories
+    runs = [(f"{args.out}/{args.variant}", k, args.input if quality == "pre" else buckets[0])]
     if scope == "domain":
-        counts = domain_counts(input_path)
+        total = docs_under(buckets)
         domains = [args.domain] if args.domain is not None else range(len(DOMAINS))
-        runs = [(f"{args.out}/{args.variant}/domain={d}", math.ceil(k * counts[d] / counts.sum()), d) for d in domains]
+        runs = [
+            (f"{args.out}/{args.variant}/domain_{d}", math.ceil(k * docs_under(dirs) / total), dirs)
+            for d in domains
+            if (dirs := domain_dirs(buckets, d))
+        ]
 
     client = SlurmRayClient()  # one node, or every node of the srun step
     client.start()
     try:
-        for output_path, n_clusters, domain in runs:
+        for output_path, n_clusters, input_path in runs:
             SemanticDeduplicationWorkflow(
                 input_path=input_path,
                 output_path=output_path,
@@ -87,7 +97,6 @@ def main() -> None:
                 id_field="id",
                 embedding_field="embedding",
                 metadata_fields=["ldec", "snapshot", "qdec", "char_len", "id", "domain", "hm"],
-                read_kwargs={"filters": [("domain", "==", domain)]} if domain is not None else None,
                 ranking_strategy=RANKING,
                 distance_metric=None,  # the ranking above replaces distance-to-centroid keep order
                 which_to_keep=None,

@@ -66,12 +66,12 @@ OUT=/path/to/study/26snap   # one directory per corpus
 ```
 
 1. Prepare the input (CPU). This first computes `$OUT/cutoffs.json` from a 1% sample of the docs: the high+mid score
-   cutoff (top 50% of characters) and the length and quality decile edges. It then writes `$OUT/input/hm={0,1}/`.
+   cutoff (top 50% of characters) and the length and quality decile edges. It then writes `$OUT/input/{low,high_mid}/domain_<d>/`.
    Check `cutoffs.json` before going on: for the 26 snapshots `hm_cut` should be close to 0.235.
    ```bash
    python step1_prepare.py --corpus 26snap --out $OUT
    ```
-2. Run k-means and pairwise for each variant (GPU). This writes `$OUT/runs/<variant>[/domain=<d>]/`. No threshold
+2. Run k-means and pairwise for each variant (GPU). This writes `$OUT/runs/<variant>[/domain_<d>]/`. No threshold
    is applied yet.
    ```bash
    for v in global-pre global-post domain-pre domain-post; do

@@ -72,12 +72,12 @@ def fetch_texts(ids: np.ndarray) -> pd.DataFrame:
     from concurrent.futures import ThreadPoolExecutor
 
     manifest = _manifest()
-    wanted = pd.DataFrame({"id": np.unique(ids)})
-    wanted["file_idx"] = wanted["id"] >> 32
+    unique = np.unique(np.asarray(ids, dtype=np.int64))
+    wanted = pd.DataFrame({"id": unique, "file_idx": unique >> 32})
 
     def read_file(item: tuple[int, pd.DataFrame]) -> pd.DataFrame:
         file_idx, group = item
-        rows = (group["id"] & 0xFFFFFFFF).to_numpy()
+        rows = group["id"].to_numpy() & 0xFFFFFFFF
         text = _read_rows(manifest[file_idx], rows, TEXT_FIELD)
         return pd.DataFrame({"id": group["id"].to_numpy(), "text": text})
 

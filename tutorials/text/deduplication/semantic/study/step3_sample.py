@@ -41,7 +41,7 @@ import glob
 
 import pandas as pd
 import pyarrow.dataset as ds
-from study import VARIANTS, hash_sample_filter
+from study import QUALITY_DIRS, VARIANTS, hash_sample_filter
 
 
 def main() -> None:
@@ -53,7 +53,7 @@ def main() -> None:
     args = parser.parse_args()
 
     keep = hash_sample_filter(args.rate)
-    input_path = args.input if args.variant.endswith("-pre") else f"{args.input}/hm=1"
+    input_path = args.input if args.variant.endswith("-pre") else f"{args.input}/{QUALITY_DIRS[1]}"
     docs = (
         ds.dataset(input_path, format="parquet")
         .to_table(

@@ -14,7 +14,7 @@
 
 """Step 7: the ids to remove at the chosen threshold (Curator IdentifyDuplicatesStage on step 2's pairwise results).
 
-Writes <runs>/<variant>[/domain=<d>]/removed-<t>/*.parquet (column id). With probes an id can appear in more than
+Writes <runs>/<variant>[/domain_<d>]/removed-<t>/*.parquet (column id). With probes an id can appear in more than
 one output file; drop duplicates when reading. Run once per domain (--domain) to use per-domain thresholds.
 
     python step7_remove.py --runs $OUT/26snap/runs --variant global-post --threshold 0.97
@@ -40,7 +40,7 @@ def main() -> None:
     parser.add_argument("--domain", type=int, help="domain variants: only this domain's run")
     args = parser.parse_args()
 
-    run = f"{args.runs}/{args.variant}" + (f"/domain={args.domain}" if args.domain is not None else "")
+    run = f"{args.runs}/{args.variant}" + (f"/domain_{args.domain}" if args.domain is not None else "")
     output_path = f"{run}/removed-{args.threshold}"
     pairwise = sorted(glob.glob(f"{run}/**/pairwise_results/*.parquet", recursive=True))
     pipeline = Pipeline(

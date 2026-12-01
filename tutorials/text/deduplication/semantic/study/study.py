@@ -57,6 +57,10 @@ DEFINITIONS = {
 # Step 1 computes the score cutoffs per corpus; characters stand in for tokens.
 HIGH_MID_TOKEN_SHARE = 0.5
 
+# Step 1 writes each quality bucket to its own input subdirectory. Not `hm=<0|1>`: readers would parse that as a
+# Hive partition column and clash with the `hm` column itself.
+QUALITY_DIRS = {0: "low", 1: "high_mid"}
+
 _GOLDEN = -7046029254386353131  # 0x9E3779B97F4A7C15 as int64 (Fibonacci hashing)
 
 
