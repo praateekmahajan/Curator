@@ -12,16 +12,54 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import os
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
+import fsspec
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.dataset as ds
 
 from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.tasks import FileGroupTask
 from nemo_curator.utils.file_utils import check_disallowed_kwargs
 from nemo_curator.utils.hash_utils import get_deterministic_hash
+
+
+def count_unique_ids(
+    path: str, storage_options: dict[str, Any] | None = None, max_ids_per_pass: int = 100_000_000
+) -> int:
+    """Count distinct ids under ``path`` in id-range passes of about ``max_ids_per_pass`` ids each.
+
+    Output files are sorted by id, so each pass reads only the row groups overlapping its range.
+    """
+    fs, root = fsspec.core.url_to_fs(path, **(storage_options or {}))
+    dataset = ds.dataset(root, filesystem=fs, format="parquet")
+    num_passes = math.ceil(dataset.count_rows() / max_ids_per_pass)
+    if num_passes == 0:
+        return 0
+    # ponytail: non-integer ids are counted in one pass, holding every id in memory.
+    if num_passes == 1 or not pa.types.is_integer(dataset.schema.field("id").type):
+        return pc.count_distinct(dataset.to_table(columns=["id"])["id"]).as_py()
+    stats = [
+        row_group.statistics["id"]
+        for fragment in dataset.get_fragments()
+        for row_group in fragment.row_groups
+        if row_group.num_rows
+    ]
+    low, high = min(s["min"] for s in stats), max(s["max"] for s in stats) + 1
+    # ponytail: equal-width ranges assume roughly uniform ids; skewed ids make some passes larger.
+    bounds = [low + (high - low) * i // num_passes for i in range(num_passes + 1)]
+    return sum(
+        pc.count_distinct(
+            dataset.to_table(columns=["id"], filter=(ds.field("id") >= start) & (ds.field("id") < stop))["id"]
+        ).as_py()
+        for start, stop in pairwise(bounds)
+    )
 
 
 @dataclass
@@ -105,8 +143,9 @@ class IdentifyDuplicatesStage(ProcessingStage[FileGroupTask, FileGroupTask]):
             ),
             ignore_index=True,
         )
-        # Write out sorted and with multiple row groups
-        df.sort_values("id", inplace=True)  # noqa: PD002
+        # With n_probes > 1 a row is scored in several clusters; list it once per batch.
+        # Batches can still share it, so count_unique_ids counts the whole output.
+        df = df.drop_duplicates("id").sort_values("id")
 
         output_file = os.path.join(self.output_path, get_deterministic_hash(all_files, tasks[0].task_id) + ".parquet")
 

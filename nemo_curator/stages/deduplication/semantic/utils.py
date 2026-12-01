@@ -26,6 +26,8 @@ from fsspec.utils import get_protocol
 from loguru import logger
 
 CUDF_COLUMN_SIZE_LIMIT = 2_000_000_000
+# With n_probes > 1, KMeans also writes each row into its nearest other clusters' files, marked with this column.
+IS_PROBE_COL = "is_probe"
 # Footer scans open one file handle or object stream per input. Batching prevents large datasets
 # from exhausting file descriptors or creating an unbounded number of concurrent remote reads.
 _FOOTER_BATCH_SIZE = 64
