@@ -42,14 +42,10 @@ import os
 import pyarrow.parquet as pq
 from study import DOMAINS, QUALITY_DIRS, VARIANTS
 
-from nemo_curator.core.client import SlurmRayClient
-from nemo_curator.stages.deduplication.semantic.ranking import RankingStrategy
-from nemo_curator.stages.deduplication.semantic.workflow import SemanticDeduplicationWorkflow
-
-RANKING = RankingStrategy.metadata_based(
-    metadata_cols=["ldec", "snapshot", "qdec", "char_len", "id"],
-    ascending=[False, False, False, False, True],
-)
+# Keep order, first = kept (RankingStrategy.metadata_based). Curator's semantic imports need cuDF, so they are deferred
+# to main(): --stages plan runs on CPU-only nodes.
+RANKING_COLUMNS = ["ldec", "snapshot", "qdec", "char_len", "id"]
+RANKING_ASCENDING = [False, False, False, False, True]
 
 
 def domain_dirs(qualities: list[str], domain: int) -> list[str]:
@@ -124,6 +120,11 @@ def main() -> None:
             print(pairwise_plan(output_path, args.gpu_seconds_per_pair))
         return
 
+    from nemo_curator.core.client import SlurmRayClient
+    from nemo_curator.stages.deduplication.semantic.ranking import RankingStrategy
+    from nemo_curator.stages.deduplication.semantic.workflow import SemanticDeduplicationWorkflow
+
+    ranking = RankingStrategy.metadata_based(metadata_cols=RANKING_COLUMNS, ascending=RANKING_ASCENDING)
     client = SlurmRayClient()  # one node, or every node of the srun step
     client.start()
     try:
@@ -135,7 +136,7 @@ def main() -> None:
                 id_field="id",
                 embedding_field="embedding",
                 metadata_fields=["ldec", "snapshot", "qdec", "char_len", "id", "domain", "hm"],
-                ranking_strategy=RANKING,
+                ranking_strategy=ranking,
                 distance_metric=None,  # the ranking above replaces distance-to-centroid keep order
                 which_to_keep=None,
                 n_probes=args.n_probes,
