@@ -142,9 +142,10 @@ def pairwise_cosine_similarity_batched(
     )
 
 
-# Upper bound on the N x B similarity workspace. A 50M-row cluster at B=1024 would need 102 GB in fp16; above this
-# bound fewer query columns are computed per batch (results are identical, only the batching changes).
-MAX_WORKSPACE_ELEMENTS = 1 << 33
+# Upper bound on the N x B similarity workspace (~68 GB in fp16). A 50M-row cluster at B=1024 would need 102 GB; above
+# this bound fewer query columns are computed per batch (results are identical, only the batching changes). Keep it
+# generous: every batch rereads the cluster's N x D candidates, so a narrow B makes very large clusters much slower.
+MAX_WORKSPACE_ELEMENTS = 1 << 35
 MIN_BATCH_COLUMNS = 64
 
 
