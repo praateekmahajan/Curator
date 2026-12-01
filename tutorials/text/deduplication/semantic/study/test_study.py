@@ -1,0 +1,106 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ruff: noqa: S101, PLR2004, PT018
+"""CPU checks for the study's own logic. Run from this directory: python -m pytest test_study.py"""
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
+from corpus_26snap import _read_rows, decode_rank_key
+from step4_audit_pairs import draw, truncate
+from step6_report import correct, pooled_rows, resolve, wilson
+from study import BAND_EDGES, band_of, hash_sample_filter
+
+
+def test_hash_sample_is_stable_and_about_the_rate() -> None:
+    ids = np.arange(200_000, dtype=np.int64) * 7919 + (5 << 32)
+    table = pa.table({"id": ids})
+    kept = ds.dataset(table).to_table(filter=hash_sample_filter(0.1))["id"].to_numpy()
+    expected = ids[(((ids * np.int64(-7046029254386353131)) >> 32) & 0xFFFFFFFF) < int(0.1 * 2**32)]
+    np.testing.assert_array_equal(kept, expected)
+    assert 0.095 < len(kept) / len(ids) < 0.105
+
+
+def test_decode_rank_key() -> None:
+    key = np.array([(7 << 40) | (3 << 36) | (25 << 31) | 1234], dtype=np.int64)
+    assert {k: int(v[0]) for k, v in decode_rank_key(key).items()} == {
+        "char_len": 1234,
+        "snapshot": 25,
+        "ldec": 3,
+        "qdec": 7,
+    }
+
+
+def test_band_of() -> None:
+    assert band_of(np.array([0.9, 0.95, 0.9699, 0.97, 1.0])).tolist() == [-1, 0, 2, 3, len(BAND_EDGES) - 1]
+
+
+def test_truncate_keeps_head_and_tail() -> None:
+    text = "a" * 300 + "b" * 100
+    out = truncate(text, 100)
+    assert out.startswith("a" * 75) and out.endswith("b" * 25) and "[... 300 characters omitted ...]" in out
+    assert truncate("short", 100) == "short"
+
+
+def test_pooled_draw_weights_scale_back_to_the_sample() -> None:
+    sample = pd.DataFrame({"hm": 1, "domain": 0, "score": [0.951] * 30 + [0.999] * 5, "max_id": 1})
+    drawn = draw(sample, "pooled", 10, None, seed=0)
+    assert drawn.groupby("band")["weight"].sum().round(6).to_dict() == {0: 30.0, 9: 5.0}
+
+
+def test_resolve_and_correct() -> None:
+    def judged(ab: str, ba: str) -> dict:
+        return {"relation_ab": {"type": {"score": ab}}, "relation_ba": {"type": {"score": ba}}}
+
+    rows = pd.DataFrame(
+        [{"pair_id": "p1", **judged("template", "template")}, {"pair_id": "p2", **judged("exact", "subset")}]
+    )
+    assert resolve(rows).to_dict() == {"p1": "template"}
+
+    types = pd.Series(["exact", "template", "subset", "subset"])
+    len_1, len_2 = pd.Series([1, 1, 5, 50]), pd.Series([1, 1, 10, 10])
+    assert correct(types, len_1, len_2, "strict").tolist() == [True, False, False, False]
+    assert correct(types, len_1, len_2, "template").tolist() == [True, True, False, False]
+    assert correct(types, len_1, len_2, "lenient").tolist() == [True, True, True, False]
+
+
+def test_pooled_precision_is_weighted_by_band() -> None:
+    # 2 judged per band; band 0 holds 90 docs (all wrong), band 9 holds 10 (all right) -> precision at 0.95 = 0.1
+    draws = pd.DataFrame(
+        {
+            "band": [0, 0, 9, 9],
+            "weight": [45, 45, 5, 5],
+            "type": ["distinct"] * 2 + ["exact"] * 2,
+            "len_1": 1,
+            "len_2": 1,
+        }
+    )
+    sample = pd.DataFrame({"hm": 1, "score": [0.951] * 90 + [0.9995] * 10, "char_len": 1, "keeper_hm": 1})
+    rows = {r["threshold"]: r for r in pooled_rows(draws, sample)}
+    assert abs(rows[0.95]["precision_strict"] - 0.1) < 1e-9 and rows[0.999]["precision_strict"] == 1.0
+    assert rows[0.95]["removed_docs"] == 1.0 and rows[0.999]["removed_docs"] == 0.1
+
+
+def test_wilson() -> None:
+    low, high = wilson(90, 100)
+    assert 0.82 < low < 0.83 and 0.94 < high < 0.95
+
+
+def test_read_rows_any_order(tmp_path) -> None:  # noqa: ANN001
+    path = str(tmp_path / "f.parquet")
+    pq.write_table(pa.table({"t": [f"r{i}" for i in range(100)]}), path, row_group_size=7)
+    assert _read_rows(path, np.array([93, 2, 50]), "t") == ["r93", "r2", "r50"]
