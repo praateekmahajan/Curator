@@ -27,16 +27,23 @@ this order is the one kept:
 Quality is the third key, so a pre-filter variant can keep a low-quality copy and drop the high+mid one. Step 6
 reports how often this happens (`keeper_low`).
 
-## Two audits
+## Audits
 
-- **Pooled audit (picks the threshold).** It draws docs per variant x domain x quality x cosine band and weights each
-  cell by its size. From one judging pass this gives precision, recall and removal at any threshold.
-- **Removal audit (checks thresholds).** At each of several thresholds (0.95 to 0.995) it draws a uniform sample of
-  the docs actually removed there. This gives a plain precision with a 95% interval to check the pooled estimate.
+- **Main audit (picks the threshold).** Per variant, from the docs that would be removed at 0.95, one doc per
+  k-means cluster x cosine band (x quality before filtering), weighted by its cell's size. Every cluster and band is
+  represented. From this one audit step 6 gets, at any threshold t >= 0.95:
+  - **precision**: the weighted share of removals that are correct; false-removal rate = 1 - precision;
+  - **recall**: of the true duplicates flagged at 0.95, the share still removed at t;
+  - **removal**: the share of docs and tokens removed, from the step 3 sample.
 
-Step 4 draws both audits in one go and step 5 judges them together.
+  Per-domain and per-quality numbers re-weight the same draws by each cell's docs in that slice
+  (post-stratification).
+- **Confirmation audit (the number to quote).** Once thresholds are chosen, ~300 uniform removed docs per variant
+  (and per domain, with `--per-domain`) at each of them, reported as plain precision with a Wilson 95% interval.
+- **Thinking re-judge (judge bias).** A random 5% of the main audit's pairs is also judged with thinking on every
+  pair; step 6 reports how far the study's labels (no thinking, tie-break on disagreement) differ, per definition.
 
-Both judge a removed doc against the doc that caused its removal (`max_id`, the doc that is kept). The judge
+All audits judge a removed doc against the doc that caused its removal (`max_id`, the doc that is kept). The judge
 labels a relation type, and step 6 turns the type into a verdict under four definitions. Every result is given for
 all docs, for high+mid docs and for low-quality docs.
 
@@ -78,7 +85,7 @@ OUT=/path/to/study/26snap   # one directory per corpus
      python step3_sample.py --input $OUT/input --runs $OUT/runs --variant $v
    done
    ```
-4. Draw the pairs for both audits (CPU). This writes `$OUT/audit/{draws.parquet,judge_input/}`.
+4. Draw the main audit (CPU). This writes `$OUT/audit/{draws.parquet,cells.parquet,judge_input/,rejudge_input/}`.
    ```bash
    python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/audit
    ```
@@ -91,6 +98,7 @@ OUT=/path/to/study/26snap   # one directory per corpus
      --endpoint http://localhost:8000/v1 --input-path $OUT/audit/judge_input --input-format parquet \
      --output-path $OUT/audit/judged_nothink --output-format parquet
    ```
+   Judge `rejudge_input/` the same way with `judge/think.yaml` into `judged_rejudge/`.
 6. Report (CPU). This writes `$OUT/audit/report.md` and CSV files.
    ```bash
    python step6_report.py --runs $OUT/runs --audit $OUT/audit
@@ -107,14 +115,20 @@ OUT=/path/to/study/26snap   # one directory per corpus
       its tokens (wasted compute) or never reaches the precision target.
    3. **Data shift**: each domain's share of tokens, and the high+mid share, before and after removal. It is shown
       twice: with the per-domain thresholds, and with one threshold for everything.
-   4. **Removal audit**: the measured precision at each audited threshold next to the pooled estimate.
-   5. **Judge**: pairs, share resolved, relation types.
+   4. **Confirmation audit**: plain precision with a 95% interval at the chosen thresholds, next to the main-audit
+      estimate (empty until step 7 below).
+   5. **Judge**: pairs, share resolved, relation types, and the gap to thinking on every pair.
 
    Each target takes a list, e.g. `--target-removal 0.1 0.15 0.2 --max-false-removal 0.05 0.1 0.15`; the report
    gets one row per value, and the per-domain verdicts and data shift are given for every false-removal rate.
    Other flags: `--min-removal` and `--definition`
    (template by default). `curves.csv` has every measure for every definition on a 0.0005 threshold grid.
-7. Write the removal list:
+7. Confirm the chosen thresholds: draw them, judge them with step 5's commands on `$OUT/confirm`, and add them to the report.
+   ```bash
+   python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/confirm --confirm 0.97 --per-domain
+   python step6_report.py --runs $OUT/runs --audit $OUT/audit --confirm $OUT/confirm
+   ```
+8. Write the removal list:
    ```bash
    python step7_remove.py --runs $OUT/runs --variant global-post --threshold 0.97
    ```

@@ -23,13 +23,15 @@ A removal is correct under (study.DEFINITIONS):
   lenient        + subset, when the removed doc is not longer than the kept one
   very_lenient   + revision
 
-Measures, for a slice of a variant (quality all / hm / low, domain all / each) and a threshold t:
+Measures, from the main audit, for a slice of a variant (quality all / hm / low, domain all / each) and any t >= 0.95:
   removed_docs, removed_chars  share of the slice's docs / characters with score >= t (step 3 sample)
-  precision                    share of those removals that are correct (pooled audit, weighted);
-                               false-removal rate = 1 - precision
-  recall                       correct removals at t / correct removals at the lowest band edge (0.95). It counts
-                               only duplicates that k-means put in a shared cluster at cosine >= 0.95.
+  precision                    weighted share correct among the draws with score >= t; false-removal rate =
+                               1 - precision
+  recall                       correct removals at t / correct removals at 0.95: of the true duplicates flagged at
+                               0.95, the share a stricter threshold still removes
   keeper_low                   share of the removals whose kept copy is low quality (pre-filter variants)
+A slice's draw weights come from cells.parquet: each drawn doc stands for its cell's docs in that slice
+(post-stratification; it assumes precision within a cluster x band cell does not depend on the domain).
 
 <audit>/report.md, for --definition (default template):
   1. Summary: per variant and quality, for each --target-removal (default 15% and 20% of tokens) the threshold
@@ -40,15 +42,17 @@ Measures, for a slice of a variant (quality all / hm / low, domain all / each) a
      the domain's tokens or the rate is never met.
   3. Data shift: share of tokens per domain (and high+mid) before and after removal at each rate, with the
      per-domain recommendation and with the single summary threshold.
-  4. Removal audit: precision with a Wilson 95% interval at each audited threshold, next to the pooled estimate.
-  5. Judge: pairs, resolution and relation types.
+  4. Confirmation audit (--confirm <dir> ...): plain precision with a Wilson 95% interval per variant, threshold
+     (and domain), next to the main-audit estimate. The number to quote.
+  5. Judge: pairs, resolution, relation types, and the non-thinking minus thinking gap per definition on the
+     re-judged share (<audit>/judged_rejudge/).
 CSV files next to it hold every definition: curves.csv (each measure on a 0.0005 threshold grid for every slice),
-operating_points.csv, recommendations.csv, shift.csv, removal_audit.csv.
+operating_points.csv, recommendations.csv, shift.csv, confirmation.csv, judge_gap.csv.
 
-When some pairs still need the tie-break, they are written to <audit>/tiebreak_input/ (judge them with
-judge/think.yaml into <audit>/judged_think/ and rerun this step).
+When some pairs still need the tie-break, they are written to <dir>/tiebreak_input/ (judge them with
+judge/think.yaml into <dir>/judged_think/ and rerun this step).
 
-    python step6_report.py --runs $OUT/runs --audit $OUT/audit
+    python step6_report.py --runs $OUT/runs --audit $OUT/audit [--confirm $OUT/confirm]
 """
 
 import argparse
@@ -125,8 +129,8 @@ def judged_only(draws: pd.DataFrame) -> pd.DataFrame:
     return draws[draws["type"].notna() & (draws["type"] != "unsure")]
 
 
-def curve(pooled: pd.DataFrame, sample: pd.DataFrame) -> pd.DataFrame:
-    """Every measure on GRID for one slice: pooled-audit draws and step 3 sample of the same slice."""
+def curve(draws: pd.DataFrame, sample: pd.DataFrame) -> pd.DataFrame:
+    """Every measure on GRID for one slice: main-audit draws (weighted for the slice) and step 3 sample."""
     score = sample["score"].fillna(-1).to_numpy()
     removed = tail_sum(score, np.ones(len(score)), GRID)
     out = pd.DataFrame(
@@ -137,7 +141,7 @@ def curve(pooled: pd.DataFrame, sample: pd.DataFrame) -> pd.DataFrame:
             "keeper_low": tail_sum(score, sample["keeper_hm"] == 0, GRID) / np.maximum(removed, 1),
         }
     )
-    judged = judged_only(pooled)
+    judged = judged_only(draws)
     drawn, weight = judged["score"].to_numpy(), judged["weight"].to_numpy()
     out["n_judged"] = tail_sum(drawn, np.ones(len(drawn)), GRID)
     weighted = tail_sum(drawn, weight, GRID)
@@ -182,6 +186,13 @@ def md_table(rows: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def slice_draws(draws: pd.DataFrame, cells: pd.DataFrame, quality: str, domain: str | int) -> pd.DataFrame:
+    """One variant's main-audit draws, weighted for the slice: the cell's docs in the slice / docs drawn."""
+    in_slice = slice_frame(cells, quality, domain)
+    per_cell = in_slice.groupby("cell")["docs"].sum() / in_slice.groupby("cell")["drawn"].first()
+    return draws.assign(weight=draws["cell"].map(per_cell)).dropna(subset=["weight"])
+
+
 def slice_frame(frame: pd.DataFrame, quality: str, domain: str | int) -> pd.DataFrame:
     if QUALITY[quality] is not None:
         frame = frame[frame["hm"] == QUALITY[quality]]
@@ -189,16 +200,18 @@ def slice_frame(frame: pd.DataFrame, quality: str, domain: str | int) -> pd.Data
 
 
 # --------------------------------------------------------------------------- sections
-def all_curves(draws: pd.DataFrame, samples: dict, args: argparse.Namespace) -> tuple[pd.DataFrame, pd.DataFrame]:
+def all_curves(
+    draws: pd.DataFrame, cells: pd.DataFrame, samples: dict, args: argparse.Namespace
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """curves.csv and operating_points.csv for every variant x quality x domain slice."""
     curves, points = [], []
     for variant, sample in samples.items():
-        pooled = draws[(draws["audit"] == "pooled") & (draws["variant"] == variant)]
+        mine, my_cells = draws[draws["variant"] == variant], cells[cells["variant"] == variant]
         for quality in QUALITY:
             if quality == "low" and variant.endswith("-post"):
                 continue
             for domain in ["all", *sorted(sample["domain"].unique())]:
-                c = curve(slice_frame(pooled, quality, domain), slice_frame(sample, quality, domain))
+                c = curve(slice_draws(mine, my_cells, quality, domain), slice_frame(sample, quality, domain))
                 key = {"variant": variant, "quality": quality, "domain": domain}
                 curves.append(c.assign(**key))
                 named = [
@@ -331,30 +344,62 @@ def shift_rows(
     return rows
 
 
-def removal_audit_rows(draws: pd.DataFrame, curves: pd.DataFrame) -> pd.DataFrame:
+def confirmation_rows(confirm: pd.DataFrame, curves: pd.DataFrame) -> pd.DataFrame:
+    """Plain precision of each uniform confirmation draw, next to the main-audit estimate at the same threshold."""
     rows = []
-    for (variant, t), group in draws[draws["audit"] == "removed"].groupby(["variant", "threshold"]):
+    for (variant, t, stratum), group in confirm.groupby(["variant", "threshold", "stratum"]):
+        domain = "all" if stratum == "all" else int(stratum)
         for quality in ("all", "hm") if variant.endswith("-pre") else ("all",):
             judged = judged_only(slice_frame(group, quality, "all"))
-            pooled = curves[
-                (curves["variant"] == variant) & (curves["quality"] == quality) & (curves["domain"] == "all")
+            main = curves[
+                (curves["variant"] == variant)
+                & (curves["quality"] == quality)
+                & (curves["domain"].astype(str) == str(domain))
             ]
-            nearest = pooled.iloc[np.abs(pooled["threshold"].to_numpy() - t).argmin()]
-            row = {"variant": variant, "quality": quality, "threshold": t, "n": len(judged)}
+            nearest = main.iloc[np.abs(main["threshold"].to_numpy() - t).argmin()] if len(main) else None
+            row = {"variant": variant, "quality": quality, "domain": domain, "threshold": t, "n": len(judged)}
             for definition in DEFINITIONS:
                 k = correct(judged["type"], judged["len_1"], judged["len_2"], definition).sum()
                 low, high = wilson(k, len(judged))
                 row[f"precision_{definition}"] = k / max(len(judged), 1)
                 row[f"low_{definition}"], row[f"high_{definition}"] = low, high
-                row[f"pooled_{definition}"] = nearest[f"precision_{definition}"]
+                row[f"main_{definition}"] = np.nan if nearest is None else nearest[f"precision_{definition}"]
             rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def judge_gap_rows(audit: str, draws: pd.DataFrame) -> pd.DataFrame:
+    """Per definition: weighted precision with the study's labels minus with thinking on every pair."""
+    think = read_dir(f"{audit}/judged_rejudge")
+    if think is None:
+        return pd.DataFrame()
+    both = draws.assign(think=draws["pair_id"].map(resolve(think)))
+    both = both[
+        both["type"].notna() & both["think"].notna() & (both["type"] != "unsure") & (both["think"] != "unsure")
+    ]
+    rows = []
+    for definition in DEFINITIONS:
+        ours = correct(both["type"], both["len_1"], both["len_2"], definition)
+        theirs = correct(both["think"], both["len_1"], both["len_2"], definition)
+        w = both["weight"]
+        rows.append(
+            {
+                "definition": definition,
+                "pairs": both["pair_id"].nunique(),
+                "study labels": (w * ours).sum() / w.sum(),
+                "thinking": (w * theirs).sum() / w.sum(),
+                "gap": (w * (ours.astype(float) - theirs)).sum() / w.sum(),
+                "label agreement": (both["type"] == both["think"]).mean(),
+            }
+        )
     return pd.DataFrame(rows)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runs", required=True, help="step 2 --out (holds <variant>/sample.parquet)")
-    parser.add_argument("--audit", required=True, help="step 4 --out")
+    parser.add_argument("--audit", required=True, help="step 4 --out of the main audit")
+    parser.add_argument("--confirm", nargs="*", default=[], help="step 4 --out of confirmation audits")
     parser.add_argument("--definition", default="template", choices=list(DEFINITIONS), help="for report.md")
     parser.add_argument(
         "--target-removal", type=float, nargs="+", default=[0.15, 0.20], help="token shares for fixed-removal points"
@@ -368,39 +413,55 @@ def main() -> None:
     d, out = args.definition, args.audit
 
     draws = pd.read_parquet(f"{out}/draws.parquet").merge(labels(out), on="pair_id")
+    cells = pd.read_parquet(f"{out}/cells.parquet")
     samples = {v: pd.read_parquet(f"{args.runs}/{v}/sample.parquet") for v in sorted(draws["variant"].unique())}
+    confirm = [pd.read_parquet(f"{c}/draws.parquet").merge(labels(c), on="pair_id") for c in args.confirm]
 
-    curves, points = all_curves(draws, samples, args)
+    curves, points = all_curves(draws, cells, samples, args)
     fixed_removal = fixed_removal_rows(points, samples, d, args.target_removal)
     fixed_false = fixed_false_rows(points, samples, d, args.max_false_removal)
     recommendations = recommendation_rows(points, samples, d, args)
     shift = shift_rows(points, recommendations, samples, d, args.max_false_removal)
-    audit_rows = removal_audit_rows(draws, curves)
+    confirmation = confirmation_rows(pd.concat(confirm), curves) if confirm else pd.DataFrame()
+    gap = judge_gap_rows(out, draws)
     pairs = draws.drop_duplicates("pair_id")
 
     curves.to_csv(f"{out}/curves.csv", index=False)
     points.to_csv(f"{out}/operating_points.csv", index=False)
     recommendations.to_csv(f"{out}/recommendations.csv", index=False)
     pd.DataFrame(shift).to_csv(f"{out}/shift.csv", index=False)
-    audit_rows.to_csv(f"{out}/removal_audit.csv", index=False)
+    confirmation.to_csv(f"{out}/confirmation.csv", index=False)
+    gap.to_csv(f"{out}/judge_gap.csv", index=False)
 
     rates, targets = ", ".join(map(pct, args.max_false_removal)), ", ".join(map(pct, args.target_removal))
-    audit_table = [
+    confirm_table = [
         {
             "variant": r["variant"],
             "quality": r["quality"],
+            "domain": r["domain"] if r["domain"] == "all" else DOMAINS[r["domain"]],
             "threshold": thr(r["threshold"]),
             "n": r["n"],
             "precision [95% CI]": f"{pct(r[f'precision_{d}'])} [{pct(r[f'low_{d}'])}, {pct(r[f'high_{d}'])}]",
-            "pooled estimate": pct(r[f"pooled_{d}"]),
+            "main-audit estimate": pct(r[f"main_{d}"]),
         }
-        for r in audit_rows.to_dict("records")
+        for r in confirmation.to_dict("records")
+    ]
+    gap_table = [
+        {
+            "definition": r["definition"],
+            "pairs": r["pairs"],
+            "study labels": pct(r["study labels"]),
+            "thinking": pct(r["thinking"]),
+            "gap": f"{100 * r['gap']:+.1f} pp",
+            "same type": pct(r["label agreement"]),
+        }
+        for r in gap.to_dict("records")
     ]
     report = [
         f"# SemDedup report: {os.path.basename(os.path.normpath(os.path.join(args.runs, '..')))}\n",
         (
             f"A removal counts as correct under **{d}**: {', '.join(sorted(DEFINITIONS[d]))}. The other definitions are "
-            "in the CSV files. Recall counts the duplicates that sit at cosine >= 0.95 in a shared cluster.\n"
+            "in the CSV files. Recall at t: of the true duplicates flagged at 0.95, the share removed at t.\n"
         ),
         "## 1. Summary\n",
         (
@@ -425,16 +486,25 @@ def main() -> None:
             "untouched) and with the single threshold from the summary.\n"
         ),
         md_table(shift),
-        "## 4. Removal audit\n",
+        "## 4. Confirmation audit\n",
         (
-            f"Uniform draws of the docs removed at each threshold: precision ({d}) with a Wilson 95% interval, next to "
-            "the pooled estimate at the same threshold.\n"
+            f"Uniform draws of the docs removed at each chosen threshold: precision ({d}) with a Wilson 95% interval, "
+            "next to the main-audit estimate at the same threshold. Quote these numbers.\n"
+            if confirm
+            else "Not run yet: draw it with `step4_audit_pairs.py --confirm <thresholds>` and pass `--confirm <dir>`.\n"
         ),
-        md_table(audit_table),
+        md_table(confirm_table),
         "## 5. Judge\n",
         f"{len(pairs):,} pairs, {pct(pairs['type'].notna().mean())} resolved. Types: "
         + ", ".join(f"{t} {pct(v)}" for t, v in pairs["type"].value_counts(normalize=True).items())
         + "\n",
+        (
+            "Study labels (no thinking, tie-break on disagreement) vs thinking on every pair, on the re-judged share; "
+            "a positive gap means the study labels overstate precision.\n"
+            if len(gap)
+            else "Thinking re-judge not run yet: judge `rejudge_input/` with judge/think.yaml into `judged_rejudge/`.\n"
+        ),
+        md_table(gap_table),
     ]
     with open(f"{out}/report.md", "w") as f:
         f.write("\n".join(report))

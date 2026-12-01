@@ -12,28 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Step 4: draw the pairs to judge for both audits, across variants, in one judge input.
+"""Step 4: draw the pairs to judge.
 
-Both audits draw from all docs of the variant: high+mid and, in the pre-filter variants, low quality too.
+Main audit (default). Per variant, from the docs that would be removed at 0.95 (score >= 0.95 in step 3's sample):
+  one doc (--per-cell) per cell = k-means cluster x cosine band (study.BAND_EDGES), x quality in the pre-filter
+  variants (x domain in the per-domain variants, whose cluster ids restart per domain).
+  weight = docs in the cell / docs drawn from it. Every cluster and band is represented, and step 6 gets
+  precision, recall and removal at any threshold >= 0.95 from this one audit; per-domain and per-quality numbers
+  come from cells.parquet (post-stratification).
+  A random --rejudge share (5%) of the pairs also goes to rejudge_input/, to be judged with thinking on every pair
+  (judge/think.yaml); step 6 reports the non-thinking minus thinking gap.
+Confirmation audit (--confirm t [t ...] [--per-domain]): per variant (and domain) and threshold, a uniform draw of
+  --per-confirm removed docs (score >= t). Step 6 reports plain precision with a Wilson 95% interval for it: the
+  number to quote for a chosen threshold. Write it to its own --out.
 
-Pooled audit: picks the threshold. Per variant x domain x quality x cosine band (study.BAND_EDGES), draw
-  --per-band docs from step 3's sample. weight = docs in that cell of the sample / docs drawn, so precision and
-  recall at any threshold are weighted sums (step 6).
-Removal audit: checks thresholds. At each of --thresholds, a uniform draw of --per-threshold docs with
-  score >= t per variant, weight 1.
-
-Every draw is spread over the k-means clusters (spread_sample): still uniform, but no large cluster is missed.
-
-Each drawn doc is judged against its max_id: the doc that would be kept. A pair drawn more than once (by both
-audits, several thresholds or several variants) is judged once. Documents are cut to --max-chars (head 3/4 +
-tail 1/4); the 100k default is ~25k tokens per document, so serve the judge with a context of at least 128k
-tokens (README, step 5).
+Each drawn doc is judged against its max_id: the doc that would be kept. A pair drawn more than once is judged
+once. Documents are cut to --max-chars (head 3/4 + tail 1/4); the 100k default is ~25k tokens per document, so
+serve the judge with a context of at least 128k tokens (README, step 5).
 
 Writes <out>/:
-  draws.parquet          audit, threshold, variant, domain, hm, band, weight, pair_id, id, max_id, score, char_len
+  draws.parquet          audit, variant, cell, stratum (confirmation: domain or "all"), domain, hm, band, threshold,
+                         weight, pair_id, id, max_id, score, char_len
+  cells.parquet          main audit: variant, cell, domain, hm, docs, drawn  (docs of each domain x quality per cell)
   judge_input/*.parquet  pair_id, text_1 (removed doc), text_2 (kept doc), len_1, len_2   (one row per pair)
+  rejudge_input/         main audit: the --rejudge share of judge_input
 
     python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/audit
+    python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/confirm --confirm 0.97 --per-domain
 """
 
 import argparse
@@ -41,7 +46,7 @@ import os
 
 import numpy as np
 import pandas as pd
-from study import AUDIT_THRESHOLDS, VARIANTS, band_of, load_corpus
+from study import BAND_EDGES, VARIANTS, band_of, load_corpus
 
 
 def truncate(text: str, max_chars: int) -> str:
@@ -52,36 +57,43 @@ def truncate(text: str, max_chars: int) -> str:
     return f"{text[:head]}\n[... {len(text) - head - tail} characters omitted ...]\n{text[-tail:]}"
 
 
-def spread_sample(frame: pd.DataFrame, k: int, seed: int) -> pd.DataFrame:
-    """k rows, each with probability k/len(frame), spread over clusters.
-
-    Systematic sampling over the rows sorted by (domain, cluster): every row keeps the same chance, so the draw
-    stays uniform and the weights hold, but the draws land evenly across clusters, and any cluster with at least
-    len(frame)/k rows is drawn at least once.
-    """
-    if k >= len(frame):
-        return frame
-    rng = np.random.default_rng(seed)
-    ordered = frame.sample(frac=1, random_state=seed).sort_values(["domain", "cluster"], kind="stable")
-    step = len(frame) / k
-    return ordered.iloc[(rng.uniform(0, step) + step * np.arange(k)).astype(int)]
+def cell_keys(variant: str) -> list[str]:
+    keys = ["cluster", "band"]
+    if variant.startswith("domain-"):
+        keys.insert(0, "domain")  # cluster ids restart in every per-domain run
+    if variant.endswith("-pre"):
+        keys.append("hm")
+    return keys
 
 
-def draw_pooled(sample: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
-    sample = sample.assign(band=band_of(sample["score"].fillna(-1).to_numpy()))
-    parts = []
-    for _, cell in sample[sample["band"] >= 0].groupby(["domain", "hm", "band"]):
-        k = min(n, len(cell))
-        parts.append(spread_sample(cell, k, seed).assign(weight=len(cell) / k))
-    return pd.concat(parts).assign(audit="pooled", threshold=np.nan)
+def draw_main(sample: pd.DataFrame, variant: str, per_cell: int, seed: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """--per-cell random docs per cell, weighted to the cell size; and each cell's docs per domain x quality."""
+    flagged = sample[sample["score"] >= BAND_EDGES[0]]
+    flagged = flagged.assign(band=band_of(flagged["score"].to_numpy()))
+    flagged["cell"] = flagged.groupby(cell_keys(variant)).ngroup()
+    draws = flagged.sample(frac=1, random_state=seed).groupby("cell").head(per_cell)
+    drawn, size = draws.groupby("cell").size(), flagged.groupby("cell").size()
+    draws = draws.assign(drawn=draws["cell"].map(drawn), weight=draws["cell"].map(size / drawn))
+    cells = flagged.groupby(["cell", "domain", "hm"]).size().rename("docs").reset_index()
+    cells["drawn"] = cells["cell"].map(drawn)
+    return draws.assign(audit="main", threshold=np.nan), cells
 
 
-def draw_removed(sample: pd.DataFrame, thresholds: list[float], n: int, seed: int) -> pd.DataFrame:
+def draw_confirm(sample: pd.DataFrame, thresholds: list[float], per_domain: bool, n: int, seed: int) -> pd.DataFrame:
+    """A uniform draw of n removed docs per threshold (and per domain)."""
     parts = []
     for t in thresholds:
         removed = sample[sample["score"] >= t]
-        parts.append(spread_sample(removed, min(n, len(removed)), seed).assign(threshold=t))
-    return pd.concat(parts).assign(audit="removed", band=-1, weight=1.0)
+        for domain, group in removed.groupby("domain") if per_domain else [("all", removed)]:
+            parts.append(group.sample(min(n, len(group)), random_state=seed).assign(threshold=t, stratum=str(domain)))
+    return pd.concat(parts).assign(audit="confirm", cell=-1, band=-1, weight=1.0)
+
+
+def write_judge_input(pairs: pd.DataFrame, path: str, rows_per_file: int, seed: int) -> None:
+    os.makedirs(path, exist_ok=True)
+    pairs = pairs.sample(frac=1, random_state=seed)  # mix variants and bands across files
+    for i, start in enumerate(range(0, len(pairs), rows_per_file)):
+        pairs.iloc[start : start + rows_per_file].to_parquet(f"{path}/part-{i:05d}.parquet", index=False)
 
 
 def main() -> None:
@@ -89,44 +101,37 @@ def main() -> None:
     parser.add_argument("--corpus", required=True, help="adapter name: corpus_<name>.py (for the texts)")
     parser.add_argument("--runs", required=True, help="step 2 --out (holds <variant>/sample.parquet)")
     parser.add_argument("--out", required=True)
-    parser.add_argument("--thresholds", type=float, nargs="+", default=AUDIT_THRESHOLDS, help="removal audit")
     parser.add_argument("--variants", nargs="+", default=VARIANTS, choices=VARIANTS)
-    parser.add_argument("--per-band", type=int, default=100, help="pooled: docs per variant x domain x quality x band")
-    parser.add_argument("--per-threshold", type=int, default=300, help="removal audit: docs per variant x threshold")
+    parser.add_argument("--per-cell", type=int, default=1, help="main audit: docs per cluster x band (x quality)")
+    parser.add_argument("--rejudge", type=float, default=0.05, help="main audit: share of pairs re-judged thinking")
+    parser.add_argument("--confirm", type=float, nargs="+", help="confirmation audit at these thresholds")
+    parser.add_argument("--per-domain", action="store_true", help="confirmation audit: draw per domain too")
+    parser.add_argument("--per-confirm", type=int, default=300, help="confirmation audit: docs per draw")
     parser.add_argument("--max-chars", type=int, default=100_000, help="per document in the judge prompt")
     parser.add_argument("--rows-per-file", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
-    parts = []
+    draws, cells = [], []
     for v in args.variants:
         sample = pd.read_parquet(f"{args.runs}/{v}/sample.parquet")
-        parts += [
-            draw_pooled(sample, args.per_band, args.seed).assign(variant=v),
-            draw_removed(sample, args.thresholds, args.per_threshold, args.seed).assign(variant=v),
-        ]
-    draws = pd.concat(parts, ignore_index=True)
+        if args.confirm:
+            draws.append(
+                draw_confirm(sample, args.confirm, args.per_domain, args.per_confirm, args.seed).assign(variant=v)
+            )
+        else:
+            d, c = draw_main(sample, v, args.per_cell, args.seed)
+            draws.append(d.assign(variant=v, stratum="all"))
+            cells.append(c.assign(variant=v))
+    draws = pd.concat(draws, ignore_index=True)
     draws["max_id"] = draws["max_id"].astype(np.int64)
     draws["pair_id"] = draws["id"].astype(str) + "-" + draws["max_id"].astype(str)
 
-    out = args.out
-    os.makedirs(f"{out}/judge_input", exist_ok=True)
-    draws[
-        [
-            "audit",
-            "threshold",
-            "variant",
-            "domain",
-            "hm",
-            "band",
-            "weight",
-            "pair_id",
-            "id",
-            "max_id",
-            "score",
-            "char_len",
-        ]
-    ].to_parquet(f"{out}/draws.parquet", index=False)
+    os.makedirs(args.out, exist_ok=True)
+    columns = ["audit", "variant", "cell", "stratum", "domain", "hm", "band", "threshold", "weight", "pair_id", "id"]
+    draws[[*columns, "max_id", "score", "char_len"]].to_parquet(f"{args.out}/draws.parquet", index=False)
+    if cells:
+        pd.concat(cells, ignore_index=True).to_parquet(f"{args.out}/cells.parquet", index=False)
 
     pairs = draws.drop_duplicates("pair_id")[["pair_id", "id", "max_id"]]
     texts = load_corpus(args.corpus).fetch_texts(np.concatenate([pairs["id"], pairs["max_id"]]))
@@ -138,13 +143,13 @@ def main() -> None:
     pairs["len_1"], pairs["len_2"] = pairs["text_1"].str.len(), pairs["text_2"].str.len()
     for column in ("text_1", "text_2"):
         pairs[column] = pairs[column].map(lambda t: truncate(t, args.max_chars))
+    pairs = pairs.drop(columns=["id", "max_id"])
 
-    pairs = pairs.sample(frac=1, random_state=args.seed)  # mix variants/bands across judge files
-    for i, start in enumerate(range(0, len(pairs), args.rows_per_file)):
-        pairs.iloc[start : start + args.rows_per_file].drop(columns=["id", "max_id"]).to_parquet(
-            f"{out}/judge_input/part-{i:05d}.parquet", index=False
-        )
-    print(f"{out}: {len(draws):,} draws, {len(pairs):,} unique pairs")
+    write_judge_input(pairs, f"{args.out}/judge_input", args.rows_per_file, args.seed)
+    if not args.confirm and args.rejudge > 0:
+        rejudge = pairs.sample(frac=args.rejudge, random_state=args.seed)
+        write_judge_input(rejudge, f"{args.out}/rejudge_input", args.rows_per_file, args.seed)
+    print(f"{args.out}: {len(draws):,} draws, {len(pairs):,} unique pairs")
 
 
 if __name__ == "__main__":

@@ -22,8 +22,8 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from corpus_26snap import _read_rows, decode_rank_key
 from step1_prepare import add_derived, compute_cutoffs
-from step4_audit_pairs import draw_pooled, draw_removed, spread_sample, truncate
-from step6_report import at_precision, at_removal, correct, curve, resolve, wilson
+from step4_audit_pairs import draw_confirm, draw_main, truncate
+from step6_report import at_precision, at_removal, correct, curve, resolve, slice_draws, wilson
 from study import BAND_EDGES, band_of, hash_sample_filter, hash_sample_mask
 
 
@@ -63,15 +63,6 @@ def test_cutoffs_split_characters_and_deciles() -> None:
     assert table["ldec"].to_pylist() == list(range(10))
 
 
-def test_spread_sample_covers_every_cluster() -> None:
-    # 10 clusters of 100 rows: a draw of 10 takes exactly one row from each
-    frame = pd.DataFrame({"domain": 0, "cluster": np.repeat(np.arange(10), 100), "row": np.arange(1000)})
-    for seed in range(5):
-        drawn = spread_sample(frame, 10, seed)
-        assert sorted(drawn["cluster"]) == list(range(10))
-        assert drawn["row"].is_unique
-
-
 def test_band_of() -> None:
     assert band_of(np.array([0.9, 0.95, 0.9699, 0.97, 1.0])).tolist() == [-1, 0, 2, 3, len(BAND_EDGES) - 1]
 
@@ -83,14 +74,42 @@ def test_truncate_keeps_head_and_tail() -> None:
     assert truncate("short", 100) == "short"
 
 
-def test_pooled_draw_weights_scale_back_to_the_sample() -> None:
-    sample = pd.DataFrame({"hm": 1, "domain": 0, "cluster": np.arange(35) % 4, "score": [0.951] * 30 + [0.999] * 5})
-    drawn = draw_pooled(sample, 10, seed=0)
-    assert drawn.groupby("band")["weight"].sum().round(6).to_dict() == {0: 30.0, 9: 5.0}
+def test_main_audit_draws_one_doc_per_cluster_band_quality() -> None:
+    # 10 clusters x 2 bands x 2 quality buckets, 5 docs each, plus docs below 0.95 that must not be drawn
+    sample = pd.DataFrame(
+        {
+            "cluster": np.repeat(np.arange(10), 20),
+            "score": np.tile(np.repeat([0.951, 0.9995], 10), 10),
+            "hm": np.tile(np.repeat([0, 1], 5), 20),
+            "domain": np.tile([0, 1], 100),
+        }
+    )
+    sample = pd.concat([sample, sample.assign(score=0.5)], ignore_index=True)
+    draws, cells = draw_main(sample, "global-pre", per_cell=1, seed=0)
+    assert len(draws) == 40  # every cluster x band x quality, once
+    assert (draws["weight"] == 5).all()
+    assert draws.groupby(["cluster", "band", "hm"]).size().eq(1).all()
+    assert cells["docs"].sum() == 200 and (cells["drawn"] == 1).all()
 
-    removed = draw_removed(sample, [0.95, 0.999], 10, seed=0)
-    assert removed.groupby("threshold").size().to_dict() == {0.95: 10, 0.999: 5}
-    assert (removed.loc[removed["threshold"] == 0.999, "score"] >= 0.999).all()
+    post, _ = draw_main(sample[sample["hm"] == 1], "global-post", per_cell=1, seed=0)
+    assert len(post) == 20  # no quality split after filtering
+
+
+def test_slice_weights_are_post_stratified() -> None:
+    # cell 0 holds 3 docs of domain 0 and 1 of domain 1; one doc was drawn from it
+    draws = pd.DataFrame({"cell": [0, 1], "weight": [4.0, 2.0]})
+    cells = pd.DataFrame({"cell": [0, 0, 1], "domain": [0, 1, 1], "hm": 1, "docs": [3, 1, 2], "drawn": [1, 1, 1]})
+    assert slice_draws(draws, cells, "all", "all")["weight"].tolist() == [4.0, 2.0]
+    assert slice_draws(draws, cells, "all", 0)["weight"].tolist() == [3.0]
+    assert slice_draws(draws, cells, "all", 1)["weight"].tolist() == [1.0, 2.0]
+
+
+def test_confirm_draws_are_uniform_per_threshold_and_domain() -> None:
+    sample = pd.DataFrame({"domain": np.repeat([0, 1], 500), "score": np.tile(np.linspace(0.9, 1.0, 500), 2)})
+    drawn = draw_confirm(sample, [0.97, 0.99], per_domain=True, n=10, seed=0)
+    assert drawn.groupby(["threshold", "stratum"]).size().eq(10).all()
+    assert (drawn["score"] >= drawn["threshold"]).all()
+    assert set(draw_confirm(sample, [0.97], per_domain=False, n=10, seed=0)["stratum"]) == {"all"}
 
 
 def test_resolve_and_correct() -> None:
@@ -138,6 +157,24 @@ def test_curve_weights_precision_recall_and_removal() -> None:
     assert np.isnan(at_removal(c[c["threshold"] > 0.99].reset_index(drop=True), 0.5)["threshold"])
 
 
+def test_recall_is_relative_to_the_duplicates_flagged_at_095() -> None:
+    # correct removals: weight 30 at 0.951 and 10 at 0.9995 -> recall 1 at 0.95, 10/40 at 0.9995
+    draws = pd.DataFrame(
+        {
+            "score": [0.951, 0.9995, 0.9995],
+            "weight": [30, 10, 5],
+            "type": ["exact", "exact", "distinct"],
+            "len_1": 1,
+            "len_2": 1,
+        }
+    )
+    sample = pd.DataFrame({"score": [0.951, 0.9995], "char_len": 1, "keeper_hm": 1})
+    c = curve(draws, sample).set_index("threshold")
+    assert c.loc[0.95, "recall_strict"] == 1.0
+    assert abs(c.loc[0.9995, "recall_strict"] - 0.25) < 1e-9
+    assert abs(c.loc[0.9995, "precision_strict"] - 10 / 15) < 1e-9
+
+
 def test_wilson() -> None:
     low, high = wilson(90, 100)
     assert 0.82 < low < 0.83 and 0.94 < high < 0.95
@@ -149,14 +186,31 @@ def test_read_rows_any_order(tmp_path) -> None:  # noqa: ANN001
     assert _read_rows(path, np.array([93, 2, 50]), "t") == ["r93", "r2", "r50"]
 
 
+def _judged(pairs: pd.DataFrame, rng: np.random.Generator, flip: float) -> pd.DataFrame:
+    """Fake judge output: higher cosine -> more often a duplicate; `flip` of the BA orders disagree."""
+    kind = np.where(rng.random(len(pairs)) < (pairs["score"].to_numpy() - 0.95) * 18, "template", "distinct")
+    other = np.where(rng.random(len(pairs)) < flip, "revision", kind)
+    return pd.DataFrame(
+        {
+            "pair_id": pairs["pair_id"].to_numpy(),
+            "text_1": "a",
+            "text_2": "b",
+            "len_1": 1,
+            "len_2": 1,
+            "relation_ab": [{"type": {"score": k, "reasoning": ""}} for k in kind],
+            "relation_ba": [{"type": {"score": k, "reasoning": ""}} for k in other],
+        }
+    )
+
+
 def test_report_end_to_end(tmp_path, monkeypatch) -> None:  # noqa: ANN001
     import sys
 
     import step6_report
 
     rng = np.random.default_rng(0)
-    runs, audit = tmp_path / "corpus" / "runs", tmp_path / "corpus" / "audit"
-    draws = []
+    runs, audit, confirm = (tmp_path / "corpus" / x for x in ("runs", "audit", "confirm"))
+    draws, cells, confirm_draws = [], [], []
     for variant in ("global-pre", "global-post"):
         n = 4000
         sample = pd.DataFrame(
@@ -168,63 +222,40 @@ def test_report_end_to_end(tmp_path, monkeypatch) -> None:  # noqa: ANN001
                 "score": np.where(rng.random(n) < 0.7, rng.uniform(0.95, 1.0, n), np.nan),
                 "max_id": rng.integers(0, n, n),
                 "keeper_hm": rng.integers(0, 2, n),
-                "cluster": rng.integers(0, 50, n),
+                "cluster": rng.integers(0, 20, n),
             }
         )
         (runs / variant).mkdir(parents=True)
         sample.to_parquet(runs / variant / "sample.parquet")
-        sample = sample.dropna(subset=["score"])
-        sample["max_id"] = sample["max_id"].astype(np.int64)
-        draws += [
-            draw_pooled(sample, 20, seed=0).assign(variant=variant),
-            draw_removed(sample, [0.97, 0.99], 50, seed=0).assign(variant=variant),
-        ]
-    draws = pd.concat(draws, ignore_index=True)
-    draws["pair_id"] = draws["id"].astype(str) + "-" + draws["max_id"].astype(str)
-    (audit / "judged_nothink").mkdir(parents=True)
-    draws.to_parquet(audit / "draws.parquet")
-
-    pairs = draws.drop_duplicates("pair_id")
-    # higher cosine -> more often a duplicate; a few pairs where the two orders disagree
-    kind = np.where(rng.random(len(pairs)) < (pairs["score"].to_numpy() - 0.95) * 18, "template", "distinct")
-    other = np.where(rng.random(len(pairs)) < 0.05, "revision", kind)
-    pd.DataFrame(
-        {
-            "pair_id": pairs["pair_id"],
-            "text_1": "a",
-            "text_2": "b",
-            "len_1": 1,
-            "len_2": 1,
-            "relation_ab": [{"type": {"score": k, "reasoning": ""}} for k in kind],
-            "relation_ba": [{"type": {"score": k, "reasoning": ""}} for k in other],
-        }
-    ).to_parquet(audit / "judged_nothink" / "part.parquet")
-
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "step6",
-            "--runs",
-            str(runs),
-            "--audit",
-            str(audit),
-            "--min-judged",
-            "5",
-            "--target-removal",
-            "0.1",
-            "0.2",
-            "--max-false-removal",
-            "0.1",
-            "0.2",
-        ],
+        sample = sample.dropna(subset=["score"]).astype({"max_id": np.int64})
+        d, c = draw_main(sample, variant, per_cell=1, seed=0)
+        draws.append(d.assign(variant=variant, stratum="all"))
+        cells.append(c.assign(variant=variant))
+        confirm_draws.append(draw_confirm(sample, [0.97], per_domain=True, n=40, seed=0).assign(variant=variant))
+    for path, frames in ((audit, draws), (confirm, confirm_draws)):
+        frame = pd.concat(frames, ignore_index=True)
+        frame["pair_id"] = frame["id"].astype(str) + "-" + frame["max_id"].astype(str)
+        (path / "judged_nothink").mkdir(parents=True)
+        frame.to_parquet(path / "draws.parquet")
+        _judged(frame.drop_duplicates("pair_id"), rng, 0.05).to_parquet(path / "judged_nothink" / "part.parquet")
+    pd.concat(cells, ignore_index=True).to_parquet(audit / "cells.parquet")
+    main_draws = pd.read_parquet(audit / "draws.parquet").drop_duplicates("pair_id")
+    (audit / "judged_rejudge").mkdir()
+    _judged(main_draws.sample(frac=0.2, random_state=0), rng, 0.0).to_parquet(
+        audit / "judged_rejudge" / "part.parquet"
     )
+
+    argv = ["step6", "--runs", str(runs), "--audit", str(audit), "--confirm", str(confirm), "--min-judged", "5"]
+    argv += ["--target-removal", "0.1", "0.2", "--max-false-removal", "0.1", "0.2"]
+    monkeypatch.setattr(sys, "argv", argv)
     step6_report.main()
     report = (audit / "report.md").read_text()
-    for heading in ("## 1. Summary", "## 2. Per-domain", "## 3. Data shift", "## 4. Removal audit", "## 5. Judge"):
+    for heading in ("## 1. Summary", "## 2. Per-domain", "## 3. Data shift", "## 4. Confirmation", "## 5. Judge"):
         assert heading in report
     assert "| 20.0% |" in report  # one row per target and rate
     assert "per-domain, <=20.0%" in report
     assert (audit / "tiebreak_input").exists()
-    for name in ("curves", "operating_points", "recommendations", "shift", "removal_audit"):
+    for name in ("curves", "operating_points", "recommendations", "shift", "confirmation", "judge_gap"):
         assert len(pd.read_csv(audit / f"{name}.csv"))
+    confirmation = pd.read_csv(audit / "confirmation.csv")
+    assert set(confirmation["domain"].astype(str)) == {"0", "1", "2"}  # per-domain draws reported per domain
