@@ -65,15 +65,15 @@ def main() -> None:
     order = np.argsort(docs["id"].to_numpy(), kind="stable")
     docs = docs.take(order)
     ids = docs["id"].to_numpy()
-    if not (np.diff(ids) > 0).all():
-        msg = "ids not unique"
+    if not np.array_equal(ids, np.arange(len(ids))):  # build_subset ids are 0..N-1, so id == row index
+        msg = "ids are not 0..N-1"
         raise ValueError(msg)
 
     pairs = ds.dataset(glob.glob(f"{out}/pairwise_results/**/*.parquet", recursive=True), format="parquet")
     pairs = pairs.to_table(columns=["id", "cosine_sim_score"])
     pid, psc = pairs["id"].to_numpy(), pairs["cosine_sim_score"].to_numpy().astype(np.float32)
     best = np.zeros(len(ids), dtype=np.float32)  # no match ahead of it -> never removed
-    np.maximum.at(best, np.searchsorted(ids, pid), psc)
+    np.maximum.at(best, pid, psc)
 
     tokens = docs["char_len"].to_numpy().astype(np.float64) / chars_per_token
     bucket = docs["quality_bucket"].to_numpy()
