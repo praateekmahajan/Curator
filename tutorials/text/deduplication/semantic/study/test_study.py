@@ -272,3 +272,38 @@ def test_fetch_texts_maps_ids_to_rows_of_their_source_file(tmp_path, monkeypatch
     ids = np.array([(9 << 32) | 3, (7 << 32) | 15, (9 << 32) | 3], dtype=np.int64)
     texts = corpus_26snap.fetch_texts(ids).set_index("id")["text"]
     assert texts.to_dict() == {(7 << 32) | 15: "f7r15", (9 << 32) | 3: "f9r3"}
+
+
+def test_corpus_2snap_read_and_fetch(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    import corpus_2snap
+
+    for snap, rows in (("CC-2013-20", 3), ("CC-2025-26", 2)):
+        (tmp_path / snap / "eng_Latn").mkdir(parents=True)
+        emb = pa.array([[float(r)] * 8 for r in range(rows)], type=pa.list_(pa.float16()))
+        pq.write_table(
+            pa.table(
+                {
+                    "quality_score": pa.array([0.1 * r for r in range(rows)], pa.float32()),
+                    "quality_domain": ["mathematics", "sports", "unknown"][:rows],
+                    "markdown": [f"{snap}-{r}" * (r + 1) for r in range(rows)],
+                    corpus_2snap.EMBEDDING: emb,
+                }
+            ),
+            tmp_path / snap / "eng_Latn" / "a.parquet",
+        )
+    monkeypatch.setattr(corpus_2snap, "ROOT", str(tmp_path))
+    corpus_2snap.embedding_files.cache_clear()
+    corpus_2snap._file_idx.cache_clear()
+    old, new = corpus_2snap.embedding_files()
+
+    t = corpus_2snap.read(old, dims=4)
+    assert t["id"].to_pylist() == [0, 1, 2]
+    assert t["domain"].to_pylist() == [5, 6, 255]  # mathematics, sports, unknown label
+    assert t["snapshot"].to_pylist() == [0, 0, 0]
+    assert t["char_len"].to_pylist() == [12, 24, 36]
+    assert t["embedding"].type.list_size == 4 and t["embedding"][2].as_py() == [2.0] * 4
+    assert corpus_2snap.read(new, dims=None)["snapshot"].to_pylist() == [15, 15]
+    assert "embedding" not in corpus_2snap.read(new, dims=None).column_names
+
+    texts = corpus_2snap.fetch_texts(np.array([(1 << 32) | 1, 2])).set_index("id")["text"].to_dict()
+    assert texts == {2: "CC-2013-20-2" * 3, (1 << 32) | 1: "CC-2025-26-1" * 2}
