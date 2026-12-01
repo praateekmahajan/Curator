@@ -8,8 +8,12 @@ stages and workflows, and writes files you can inspect before running the next s
 |---|---|---|
 | `global-pre` | all docs | 2000 |
 | `global-post` | high+mid docs (top 50% of tokens by quality score) | 2000 |
-| `domain-pre` | all docs, one run per domain | 2000 x domain's share of docs |
+| `domain-pre` | all docs, one run per domain | scaled down by the domain's size (below) |
 | `domain-post` | high+mid docs, one run per domain | same rule |
+
+A per-domain run gets `ceil(2000 x docs in the domain / docs in the variant)` clusters, so every run has the same
+mean cluster size as the global one. For example, if a domain holds 5% of the docs it gets 100 clusters, and a
+domain with 0.5% gets 10.
 
 All variants use 3 probes (a doc is compared in its 3 nearest clusters) and the same keep order. The first doc in
 this order is the one kept:
@@ -26,9 +30,11 @@ reports how often this happens (`keeper_low`).
 ## Two audits
 
 - **Pooled audit (picks the threshold).** It draws docs per variant x domain x quality x cosine band and weights each
-  cell by its size. This gives a precision at every band edge in one judging pass.
-- **Removal audit (checks the threshold).** It draws a uniform sample of the docs actually removed at the chosen
-  threshold. This gives a plain precision with a 95% interval.
+  cell by its size. From one judging pass this gives precision, recall and removal at any threshold.
+- **Removal audit (checks thresholds).** At each of several thresholds (0.95 to 0.995) it draws a uniform sample of
+  the docs actually removed there. This gives a plain precision with a 95% interval to check the pooled estimate.
+
+Step 4 draws both audits in one go and step 5 judges them together.
 
 Both judge a removed doc against the doc that caused its removal (`max_id`, the doc that is kept). The judge
 labels a relation type, and step 6 turns the type into a verdict under four definitions. Every result is given for
@@ -72,9 +78,9 @@ OUT=/path/to/study/26snap   # one directory per corpus
      python step3_sample.py --input $OUT/input --runs $OUT/runs --variant $v
    done
    ```
-4. Draw the pooled-audit pairs (CPU). This writes `$OUT/audit/pooled/{draws.parquet,judge_input/}`.
+4. Draw the pairs for both audits (CPU). This writes `$OUT/audit/{draws.parquet,judge_input/}`.
    ```bash
-   python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/audit --audit pooled
+   python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/audit
    ```
 5. Judge the pairs (GPU). Serve the judge model with any OpenAI-compatible server. DeepSeek-V4.1-Flash needs its own
    vLLM container, so start it yourself and pass `--endpoint`. The two orders of each pair are two judge columns.
@@ -82,21 +88,31 @@ OUT=/path/to/study/26snap   # one directory per corpus
    step 4's `--max-chars`.
    ```bash
    python ../../../../eval/llm_judge/run_llm_judge.py --judge-config judge/nothink.yaml \
-     --endpoint http://localhost:8000/v1 --input-path $OUT/audit/pooled/judge_input --input-format parquet \
-     --output-path $OUT/audit/pooled/judged_nothink --output-format parquet
+     --endpoint http://localhost:8000/v1 --input-path $OUT/audit/judge_input --input-format parquet \
+     --output-path $OUT/audit/judged_nothink --output-format parquet
    ```
-6. Report (CPU).
+6. Report (CPU). This writes `$OUT/audit/report.md` and CSV files.
    ```bash
-   python step6_report.py --runs $OUT/runs --audit-dir $OUT/audit/pooled
+   python step6_report.py --runs $OUT/runs --audit $OUT/audit
    ```
    The first time, this writes `tiebreak_input/` for the pairs whose two orders disagree. Judge those with
-   `judge/think.yaml` into `judged_think/`, then rerun step 6. Pick the threshold from `precision.csv`.
-7. Check the chosen threshold with a removal audit by repeating steps 4-6 with these flags:
-   ```bash
-   python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/audit --audit removed --threshold 0.97
-   ```
-   This writes `$OUT/audit/removed-0.97/`; judge it and report on it the same way as the pooled audit.
-8. Write the removal list:
+   `judge/think.yaml` into `judged_think/`, then rerun step 6. The report has five sections:
+   1. **Summary**, per variant, for all docs and for high+mid:
+      - the threshold that removes 15% of tokens, with its precision and recall;
+      - the lowest threshold with at most 10% wrong removals, with the tokens and docs it removes, its recall, and
+        how often the kept copy is low quality.
+
+      The `-pre` rows give the thresholds for dedup before quality filtering.
+   2. **Per-domain recommendation**: that threshold per domain, or "skip" when a domain would lose less than 1% of
+      its tokens (wasted compute) or never reaches the precision target.
+   3. **Data shift**: each domain's share of tokens, and the high+mid share, before and after removal. It is shown
+      twice: with the per-domain thresholds, and with one threshold for everything.
+   4. **Removal audit**: the measured precision at each audited threshold next to the pooled estimate.
+   5. **Judge**: pairs, share resolved, relation types.
+
+   Flags change the targets: `--target-removal`, `--max-false-removal`, `--min-removal`, and `--definition`
+   (template by default). `curves.csv` has every measure for every definition on a 0.0005 threshold grid.
+7. Write the removal list:
    ```bash
    python step7_remove.py --runs $OUT/runs --variant global-post --threshold 0.97
    ```

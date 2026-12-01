@@ -12,32 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Step 6: resolve the judge labels and report precision and removal.
+"""Step 6: resolve the judge labels and write one report comparing the variants.
 
 Label of a pair: the no-thinking type if both document orders agree, else the thinking tie-break's type if its
-two orders agree, else unresolved. Unresolved and `unsure` pairs are left out of precision.
+two orders agree, else unresolved. Unresolved and `unsure` pairs are left out.
 
 A removal is correct under (study.DEFINITIONS):
-  strict     exact, near_exact
-  template   + template
+  strict         exact, near_exact
+  template       + template
   lenient        + subset, when the removed doc is not longer than the kept one
   very_lenient   + revision
 
-Every result is reported for quality = all, hm (high+mid) and low (pre-filter variants only).
+Measures, for a slice of a variant (quality all / hm / low, domain all / each) and a threshold t:
+  removed_docs, removed_chars  share of the slice's docs / characters with score >= t (step 3 sample)
+  precision                    share of those removals that are correct (pooled audit, weighted);
+                               false-removal rate = 1 - precision
+  recall                       correct removals at t / correct removals at the lowest band edge (0.95). It counts
+                               only duplicates that k-means put in a shared cluster at cosine >= 0.95.
+  keeper_low                   share of the removals whose kept copy is low quality (pre-filter variants)
 
-Pooled audit (<audit_dir> = <out>/pooled): per variant x quality, and per variant x quality x domain, at every
-band edge t:
-  removed_docs, removed_chars   share of docs / characters with score >= t (step 3 sample)
-  keeper_low                    share of those removals whose kept doc is low quality (pre-filter only)
-  precision_<def>, n            weighted by the pooled draw weights over bands >= t
-  -> <audit_dir>/precision.csv. Pick the threshold here.
-Removal audit (<audit_dir> = <out>/removed-<t>): per variant x quality, precision with a Wilson 95% interval.
-  -> <audit_dir>/precision.csv
+<audit>/report.md, for --definition (default template):
+  1. Summary: per variant and quality, the threshold that removes --target-removal of the tokens (with its
+     precision and recall), and the lowest threshold whose false-removal rate stays <= --max-false-removal at it
+     and every higher threshold (with its removal and recall). Pre- vs post-filter thresholds sit side by side.
+  2. Per-domain recommendation: that threshold per domain, or "skip" when it removes < --min-removal of the
+     domain's tokens or the false-removal target is never met.
+  3. Data shift: share of tokens per domain (and high+mid) before and after removal, with the per-domain
+     recommendation and with the single summary threshold.
+  4. Removal audit: precision with a Wilson 95% interval at each audited threshold, next to the pooled estimate.
+  5. Judge: pairs, resolution and relation types.
+CSV files next to it hold every definition: curves.csv (each measure on a 0.0005 threshold grid for every slice),
+operating_points.csv, recommendations.csv, shift.csv, removal_audit.csv.
 
-When some pairs still need the tie-break, they are written to <audit_dir>/tiebreak_input/ (judge them with
-judge/think.yaml into <audit_dir>/judged_think/ and rerun this step).
+When some pairs still need the tie-break, they are written to <audit>/tiebreak_input/ (judge them with
+judge/think.yaml into <audit>/judged_think/ and rerun this step).
 
-    python step6_report.py --runs $OUT/runs --audit-dir $OUT/audit/pooled
+    python step6_report.py --runs $OUT/runs --audit $OUT/audit
 """
 
 import argparse
@@ -46,9 +56,13 @@ import os
 
 import numpy as np
 import pandas as pd
-from study import BAND_EDGES, DEFINITIONS
+from study import BAND_EDGES, DEFINITIONS, DOMAINS
+
+GRID = np.round(BAND_EDGES[0] + 0.0005 * np.arange(round((1 - BAND_EDGES[0]) / 0.0005)), 4)  # 0.95 .. 0.9995
+QUALITY = {"all": None, "hm": 1, "low": 0}
 
 
+# --------------------------------------------------------------------------- labels
 def resolve(judged: pd.DataFrame) -> pd.Series:
     """pair_id -> type where both orders agree (NaN otherwise)."""
     ab = judged["relation_ab"].map(lambda r: r["type"]["score"])
@@ -63,6 +77,34 @@ def correct(types: pd.Series, len_1: pd.Series, len_2: pd.Series, definition: st
     return ok
 
 
+def read_dir(path: str) -> pd.DataFrame | None:
+    """All judge output under `path` (run_llm_judge.py --output-format parquet), or None."""
+    files = glob.glob(f"{path}/**/*.parquet", recursive=True)
+    return pd.concat(map(pd.read_parquet, files), ignore_index=True) if files else None
+
+
+def labels(audit: str) -> pd.DataFrame:
+    """pair_id, type, len_1, len_2 for every judged pair; writes tiebreak_input/ when needed."""
+    nothink = read_dir(f"{audit}/judged_nothink")
+    if nothink is None:
+        msg = f"no judge output in {audit}/judged_nothink (step 5)"
+        raise FileNotFoundError(msg)
+    types = resolve(nothink)
+    think = read_dir(f"{audit}/judged_think")
+    if think is not None:
+        types = pd.concat([types, resolve(think).drop(types.index, errors="ignore")])
+
+    pending = nothink[~nothink["pair_id"].isin(types.index)]
+    if think is None and len(pending):
+        os.makedirs(f"{audit}/tiebreak_input", exist_ok=True)
+        pending[["pair_id", "text_1", "text_2", "len_1", "len_2"]].to_parquet(
+            f"{audit}/tiebreak_input/part-00000.parquet", index=False
+        )
+        print(f"{len(pending):,} of {len(nothink):,} pairs disagree: judge {audit}/tiebreak_input with think.yaml")
+    return nothink[["pair_id", "len_1", "len_2"]].assign(type=nothink["pair_id"].map(types))
+
+
+# --------------------------------------------------------------------------- measures
 def wilson(k: float, n: float, z: float = 1.96) -> tuple[float, float]:
     if n == 0:
         return np.nan, np.nan
@@ -71,104 +113,296 @@ def wilson(k: float, n: float, z: float = 1.96) -> tuple[float, float]:
     return (centre - half) / (1 + z * z / n), (centre + half) / (1 + z * z / n)
 
 
-def read_dir(path: str) -> pd.DataFrame | None:
-    """All judge output under `path` (run_llm_judge.py --output-format parquet), or None."""
-    files = glob.glob(f"{path}/**/*.parquet", recursive=True)
-    return pd.concat(map(pd.read_parquet, files), ignore_index=True) if files else None
+def tail_sum(scores: np.ndarray, values: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
+    """Sum of `values` over scores >= t, for every t."""
+    order = np.argsort(scores, kind="stable")
+    prefix = np.concatenate([[0.0], np.cumsum(np.asarray(values, dtype=float)[order])])
+    return prefix[-1] - prefix[np.searchsorted(scores[order], thresholds, side="left")]
 
 
-def labels(audit_dir: str) -> pd.DataFrame:
-    """pair_id, type, len_1, len_2 for every judged pair; writes tiebreak_input/ when needed."""
-    nothink = read_dir(f"{audit_dir}/judged_nothink")
-    if nothink is None:
-        msg = f"no judge output in {audit_dir}/judged_nothink (step 5)"
-        raise FileNotFoundError(msg)
-    types = resolve(nothink)
-    think = read_dir(f"{audit_dir}/judged_think")
-    if think is not None:
-        types = pd.concat([types, resolve(think).drop(types.index, errors="ignore")])
+def judged_only(draws: pd.DataFrame) -> pd.DataFrame:
+    return draws[draws["type"].notna() & (draws["type"] != "unsure")]
 
-    pending = nothink[~nothink["pair_id"].isin(types.index)]
-    if think is None and len(pending):
-        os.makedirs(f"{audit_dir}/tiebreak_input", exist_ok=True)
-        pending[["pair_id", "text_1", "text_2", "len_1", "len_2"]].to_parquet(
-            f"{audit_dir}/tiebreak_input/part-00000.parquet", index=False
-        )
-        print(f"{len(pending):,} of {len(nothink):,} pairs disagree: judge {audit_dir}/tiebreak_input with think.yaml")
-    out = nothink[["pair_id", "len_1", "len_2"]].assign(type=nothink["pair_id"].map(types))
-    print(f"resolved {out['type'].notna().mean():.1%} of {len(out):,} pairs")
+
+def curve(pooled: pd.DataFrame, sample: pd.DataFrame) -> pd.DataFrame:
+    """Every measure on GRID for one slice: pooled-audit draws and step 3 sample of the same slice."""
+    score = sample["score"].fillna(-1).to_numpy()
+    removed = tail_sum(score, np.ones(len(score)), GRID)
+    out = pd.DataFrame(
+        {
+            "threshold": GRID,
+            "removed_docs": removed / max(len(score), 1),
+            "removed_chars": tail_sum(score, sample["char_len"], GRID) / max(sample["char_len"].sum(), 1),
+            "keeper_low": tail_sum(score, sample["keeper_hm"] == 0, GRID) / np.maximum(removed, 1),
+        }
+    )
+    judged = judged_only(pooled)
+    drawn, weight = judged["score"].to_numpy(), judged["weight"].to_numpy()
+    out["n_judged"] = tail_sum(drawn, np.ones(len(drawn)), GRID)
+    weighted = tail_sum(drawn, weight, GRID)
+    for definition in DEFINITIONS:
+        ok = correct(judged["type"], judged["len_1"], judged["len_2"], definition).to_numpy()
+        hits = tail_sum(drawn, weight * ok, GRID)
+        out[f"precision_{definition}"] = np.where(out["n_judged"] > 0, hits / np.maximum(weighted, 1e-12), np.nan)
+        out[f"recall_{definition}"] = hits / max((weight * ok).sum(), 1e-12)
     return out
 
 
-QUALITY = {"all": None, "hm": 1, "low": 0}
+def at_removal(curve_: pd.DataFrame, target: float, column: str = "removed_chars") -> pd.Series:
+    """The grid row whose removal is closest to `target`; NaN when even the lowest edge removes less."""
+    if curve_[column].iloc[0] < target:
+        return pd.Series(np.nan, index=curve_.columns)
+    return curve_.iloc[(curve_[column] - target).abs().argmin()]
 
 
-def pooled_rows(draws: pd.DataFrame, sample: pd.DataFrame) -> list[dict]:
+def at_precision(curve_: pd.DataFrame, definition: str, min_precision: float, min_judged: int) -> pd.Series:
+    """The lowest threshold whose precision, and that of every higher threshold, is >= min_precision."""
+    precision = curve_[f"precision_{definition}"].where(curve_["n_judged"] >= min_judged)  # too few judged: NaN
+    worst_above = precision[::-1].cummin()[::-1]  # NaN thresholds are skipped, not counted as failing
+    ok = (worst_above >= min_precision) & precision.notna()
+    return curve_[ok].iloc[0] if ok.any() else pd.Series(np.nan, index=curve_.columns)
+
+
+# --------------------------------------------------------------------------- report helpers
+def pct(x: float) -> str:
+    return "n/a" if pd.isna(x) else f"{100 * x:.1f}%"
+
+
+def thr(x: float) -> str:
+    return "n/a" if pd.isna(x) else f"{x:.4f}"
+
+
+def md_table(rows: list[dict]) -> str:
+    if not rows:
+        return "(none)\n"
+    head = list(rows[0])
+    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    lines += ["| " + " | ".join(str(r[h]) for h in head) + " |" for r in rows]
+    return "\n".join(lines) + "\n"
+
+
+def slice_frame(frame: pd.DataFrame, quality: str, domain: str | int) -> pd.DataFrame:
+    if QUALITY[quality] is not None:
+        frame = frame[frame["hm"] == QUALITY[quality]]
+    return frame if domain == "all" else frame[frame["domain"] == domain]
+
+
+# --------------------------------------------------------------------------- sections
+def all_curves(draws: pd.DataFrame, samples: dict, args: argparse.Namespace) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """curves.csv and operating_points.csv for every variant x quality x domain slice."""
+    curves, points = [], []
+    for variant, sample in samples.items():
+        pooled = draws[(draws["audit"] == "pooled") & (draws["variant"] == variant)]
+        for quality in QUALITY:
+            if quality == "low" and variant.endswith("-post"):
+                continue
+            for domain in ["all", *sorted(sample["domain"].unique())]:
+                c = curve(slice_frame(pooled, quality, domain), slice_frame(sample, quality, domain))
+                key = {"variant": variant, "quality": quality, "domain": domain}
+                curves.append(c.assign(**key))
+                named = [
+                    ("fixed_tokens", at_removal(c, args.target_removal)),
+                    ("fixed_docs", at_removal(c, args.target_removal, "removed_docs")),
+                ] + [
+                    (f"max_false_{x}", at_precision(c, x, 1 - args.max_false_removal, args.min_judged))
+                    for x in DEFINITIONS
+                ]
+                points += [{**key, "point": name, **row.to_dict()} for name, row in named]
+    return pd.concat(curves, ignore_index=True), pd.DataFrame(points)
+
+
+def lookup(points: pd.DataFrame, variant: str, quality: str, domain: str | int, name: str) -> pd.Series:
+    hit = points[
+        (points["variant"] == variant)
+        & (points["quality"] == quality)
+        & (points["domain"].astype(str) == str(domain))
+        & (points["point"] == name)
+    ]
+    return hit.iloc[0]
+
+
+def summary_rows(points: pd.DataFrame, samples: dict, d: str, args: argparse.Namespace) -> list[dict]:
     rows = []
-    for i, t in enumerate(BAND_EDGES):
-        removed = sample["score"] >= t
-        row = {
-            "threshold": t,
-            "removed_docs": removed.mean(),
-            "removed_chars": sample.loc[removed, "char_len"].sum() / sample["char_len"].sum(),
-            "keeper_low": (sample.loc[removed, "keeper_hm"] == 0).mean(),
-        }
-        above = draws[(draws["band"] >= i) & draws["type"].notna() & (draws["type"] != "unsure")]
-        row["n"] = len(above)
-        for definition in DEFINITIONS:
-            ok = correct(above["type"], above["len_1"], above["len_2"], definition)
-            row[f"precision_{definition}"] = (above["weight"] * ok).sum() / above["weight"].sum()
-        rows.append(row)
+    for variant in samples:
+        for quality in ("all", "hm"):
+            fixed = lookup(points, variant, quality, "all", "fixed_tokens")
+            safe = lookup(points, variant, quality, "all", f"max_false_{d}")
+            rows.append(
+                {
+                    "variant": variant,
+                    "quality": quality,
+                    f"t @ {pct(args.target_removal)} tokens": thr(fixed["threshold"]),
+                    "precision": pct(fixed[f"precision_{d}"]),
+                    "recall": pct(fixed[f"recall_{d}"]),
+                    f"t @ <={pct(args.max_false_removal)} false": thr(safe["threshold"]),
+                    "tokens removed": pct(safe["removed_chars"]),
+                    "docs removed": pct(safe["removed_docs"]),
+                    "recall at t": pct(safe[f"recall_{d}"]),
+                    "kept copy low-quality": pct(safe["keeper_low"]),
+                }
+            )
     return rows
 
 
-def quality_slices(draws: pd.DataFrame) -> list[tuple[str, str, pd.DataFrame]]:
-    """(variant, quality, draws) for quality all/hm/low; post-filter variants have no low-quality docs."""
-    return [
-        (variant, quality, group if hm is None else group[group["hm"] == hm])
-        for variant, group in draws.groupby("variant")
-        for quality, hm in QUALITY.items()
-        if not (hm == 0 and variant.endswith("-post"))
-    ]
+def recommendation_rows(points: pd.DataFrame, samples: dict, d: str, args: argparse.Namespace) -> pd.DataFrame:
+    """Per variant x domain (quality all: what a production run removes); `threshold_used` is NaN for a skip."""
+    rows = []
+    for variant, sample in samples.items():
+        for domain in sorted(sample["domain"].unique()):
+            safe = lookup(points, variant, "all", domain, f"max_false_{d}")
+            if pd.isna(safe["threshold"]):
+                verdict = "skip: false-removal target not met"
+            elif safe["removed_chars"] < args.min_removal:
+                verdict = f"skip: removes < {pct(args.min_removal)}"
+            else:
+                verdict = f"dedup at {thr(safe['threshold'])}"
+            rows.append(
+                {
+                    "variant": variant,
+                    "domain": DOMAINS[domain],
+                    "domain_code": domain,
+                    "token share": pct(
+                        sample.loc[sample["domain"] == domain, "char_len"].sum() / sample["char_len"].sum()
+                    ),
+                    "threshold": thr(safe["threshold"]),
+                    "tokens removed": pct(safe["removed_chars"]),
+                    "recall": pct(safe[f"recall_{d}"]),
+                    "verdict": verdict,
+                    "threshold_used": safe["threshold"] if verdict.startswith("dedup") else np.nan,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def shift_rows(points: pd.DataFrame, recommendations: pd.DataFrame, samples: dict, d: str) -> list[dict]:
+    rows = []
+    for variant, sample in samples.items():
+        chars, score = sample["char_len"], sample["score"].fillna(-1)
+        per_domain = recommendations[recommendations["variant"] == variant].set_index("domain_code")["threshold_used"]
+        one = lookup(points, variant, "all", "all", f"max_false_{d}")["threshold"]
+        keep = {
+            "before": pd.Series(True, index=sample.index),
+            "after, per-domain": score < sample["domain"].map(per_domain).fillna(np.inf),
+            "after, one threshold": score < (one if pd.notna(one) else np.inf),
+        }
+        shares = {name: chars[m].groupby(sample["domain"][m]).sum() / chars[m].sum() for name, m in keep.items()}
+        for domain in sorted(sample["domain"].unique()):
+            rows.append(
+                {"variant": variant, "": DOMAINS[domain], **{k: pct(v.get(domain, 0)) for k, v in shares.items()}}
+            )
+        rows.append(
+            {
+                "variant": variant,
+                "": "high+mid",
+                **{k: pct(chars[m & (sample["hm"] == 1)].sum() / chars[m].sum()) for k, m in keep.items()},
+            }
+        )
+        rows.append(
+            {"variant": variant, "": "tokens kept", **{k: pct(chars[m].sum() / chars.sum()) for k, m in keep.items()}}
+        )
+    return rows
+
+
+def removal_audit_rows(draws: pd.DataFrame, curves: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for (variant, t), group in draws[draws["audit"] == "removed"].groupby(["variant", "threshold"]):
+        for quality in ("all", "hm") if variant.endswith("-pre") else ("all",):
+            judged = judged_only(slice_frame(group, quality, "all"))
+            pooled = curves[
+                (curves["variant"] == variant) & (curves["quality"] == quality) & (curves["domain"] == "all")
+            ]
+            nearest = pooled.iloc[np.abs(pooled["threshold"].to_numpy() - t).argmin()]
+            row = {"variant": variant, "quality": quality, "threshold": t, "n": len(judged)}
+            for definition in DEFINITIONS:
+                k = correct(judged["type"], judged["len_1"], judged["len_2"], definition).sum()
+                low, high = wilson(k, len(judged))
+                row[f"precision_{definition}"] = k / max(len(judged), 1)
+                row[f"low_{definition}"], row[f"high_{definition}"] = low, high
+                row[f"pooled_{definition}"] = nearest[f"precision_{definition}"]
+            rows.append(row)
+    return pd.DataFrame(rows)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runs", required=True, help="step 2 --out (holds <variant>/sample.parquet)")
-    parser.add_argument("--audit-dir", required=True, help="step 4 output: <out>/pooled or <out>/removed-<t>")
+    parser.add_argument("--audit", required=True, help="step 4 --out")
+    parser.add_argument("--definition", default="template", choices=list(DEFINITIONS), help="for report.md")
+    parser.add_argument("--target-removal", type=float, default=0.15, help="token share for the fixed-removal point")
+    parser.add_argument("--max-false-removal", type=float, default=0.10, help="false-removal rate for the threshold")
+    parser.add_argument("--min-removal", type=float, default=0.01, help="skip a domain that would lose less")
+    parser.add_argument("--min-judged", type=int, default=30, help="judged pairs needed above a threshold")
     args = parser.parse_args()
+    d, out = args.definition, args.audit
 
-    draws = pd.read_parquet(f"{args.audit_dir}/draws.parquet").merge(labels(args.audit_dir), on="pair_id")
-    rows = []
-    pooled = os.path.basename(args.audit_dir.rstrip("/")) == "pooled"
-    for variant, quality, group in quality_slices(draws):
-        if pooled:
-            sample = pd.read_parquet(f"{args.runs}/{variant}/sample.parquet")
-            if QUALITY[quality] is not None:
-                sample = sample[sample["hm"] == QUALITY[quality]]
-            for domain, cell in [("all", group), *group.groupby("domain")]:
-                cell_sample = sample if domain == "all" else sample[sample["domain"] == domain]
-                rows += [
-                    {"variant": variant, "quality": quality, "domain": domain, **r}
-                    for r in pooled_rows(cell, cell_sample)
-                ]
-        else:
-            judged = group[group["type"].notna() & (group["type"] != "unsure")]
-            row = {"variant": variant, "quality": quality, "n": len(judged)}
-            for definition in DEFINITIONS:
-                k = correct(judged["type"], judged["len_1"], judged["len_2"], definition).sum()
-                low, high = wilson(k, len(judged))
-                row |= {
-                    f"precision_{definition}": k / max(len(judged), 1),
-                    f"low_{definition}": low,
-                    f"high_{definition}": high,
-                }
-            rows.append(row)
+    draws = pd.read_parquet(f"{out}/draws.parquet").merge(labels(out), on="pair_id")
+    samples = {v: pd.read_parquet(f"{args.runs}/{v}/sample.parquet") for v in sorted(draws["variant"].unique())}
 
-    report = pd.DataFrame(rows)
-    report.to_csv(f"{args.audit_dir}/precision.csv", index=False)
-    with pd.option_context("display.max_rows", None, "display.width", 200, "display.float_format", "{:.3f}".format):
-        print(report)
+    curves, points = all_curves(draws, samples, args)
+    summary = summary_rows(points, samples, d, args)
+    recommendations = recommendation_rows(points, samples, d, args)
+    shift = shift_rows(points, recommendations, samples, d)
+    audit_rows = removal_audit_rows(draws, curves)
+    pairs = draws.drop_duplicates("pair_id")
+
+    curves.to_csv(f"{out}/curves.csv", index=False)
+    points.to_csv(f"{out}/operating_points.csv", index=False)
+    recommendations.to_csv(f"{out}/recommendations.csv", index=False)
+    pd.DataFrame(shift).to_csv(f"{out}/shift.csv", index=False)
+    audit_rows.to_csv(f"{out}/removal_audit.csv", index=False)
+
+    false_rate, target = pct(args.max_false_removal), pct(args.target_removal)
+    audit_table = [
+        {
+            "variant": r["variant"],
+            "quality": r["quality"],
+            "threshold": thr(r["threshold"]),
+            "n": r["n"],
+            "precision [95% CI]": f"{pct(r[f'precision_{d}'])} [{pct(r[f'low_{d}'])}, {pct(r[f'high_{d}'])}]",
+            "pooled estimate": pct(r[f"pooled_{d}"]),
+        }
+        for r in audit_rows.to_dict("records")
+    ]
+    report = [
+        f"# SemDedup report: {os.path.basename(os.path.normpath(os.path.join(args.runs, '..')))}\n",
+        (
+            f"A removal counts as correct under **{d}**: {', '.join(sorted(DEFINITIONS[d]))}. The other definitions are "
+            "in the CSV files. Recall counts the duplicates that sit at cosine >= 0.95 in a shared cluster.\n"
+        ),
+        "## 1. Summary\n",
+        (
+            f"Left: the threshold that removes {target} of the tokens, with its precision and recall. Right: the lowest "
+            f"threshold with at most {false_rate} wrong removals there and at every higher threshold (needs "
+            f"{args.min_judged}+ judged pairs), with what it removes. Compare `-pre` and `-post` rows for the thresholds "
+            "before vs after quality filtering.\n"
+        ),
+        md_table(summary),
+        "## 2. Per-domain recommendation\n",
+        (
+            f"Per domain: the lowest threshold with at most {false_rate} wrong removals in that domain. Skip a domain "
+            f"where that removes less than {pct(args.min_removal)} of its tokens.\n"
+        ),
+        md_table(recommendations.drop(columns=["domain_code", "threshold_used"]).to_dict("records")),
+        "## 3. Data shift (share of tokens)\n",
+        (
+            "Before removal, after removing with the per-domain thresholds above (skipped domains untouched), and after "
+            "removing with the single threshold from the summary.\n"
+        ),
+        md_table(shift),
+        "## 4. Removal audit\n",
+        (
+            f"Uniform draws of the docs removed at each threshold: precision ({d}) with a Wilson 95% interval, next to "
+            "the pooled estimate at the same threshold.\n"
+        ),
+        md_table(audit_table),
+        "## 5. Judge\n",
+        f"{len(pairs):,} pairs, {pct(pairs['type'].notna().mean())} resolved. Types: "
+        + ", ".join(f"{t} {pct(v)}" for t, v in pairs["type"].value_counts(normalize=True).items())
+        + "\n",
+    ]
+    with open(f"{out}/report.md", "w") as f:
+        f.write("\n".join(report))
+    print(f"wrote {out}/report.md")
 
 
 if __name__ == "__main__":

@@ -45,6 +45,9 @@ VARIANTS = ["global-pre", "global-post", "domain-pre", "domain-post"]
 # Cosine bands for the pooled audit. Precision and removal are reported at each edge.
 BAND_EDGES = [0.95, 0.96, 0.965, 0.97, 0.975, 0.98, 0.985, 0.99, 0.995, 0.999]
 
+# Thresholds checked by the removal audit (step 4), each with its own uniform draw of removed docs.
+AUDIT_THRESHOLDS = [0.95, 0.96, 0.97, 0.98, 0.99, 0.995]
+
 # Duplicate definitions applied to the judge's relation type (prompt: judge/system.jinja).
 DEFINITIONS = {
     "strict": {"exact", "near_exact"},

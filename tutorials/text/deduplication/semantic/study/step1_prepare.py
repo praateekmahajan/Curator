@@ -45,7 +45,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 from study import HIGH_MID_TOKEN_SHARE, hash_sample_mask, load_corpus
 
-from nemo_curator.backends.xenna import XennaExecutor
+from nemo_curator.backends.ray_data import RayDataExecutor
 from nemo_curator.core.client import SlurmRayClient
 from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.base import ProcessingStage
@@ -149,7 +149,7 @@ def main() -> None:
 
     def run(stage: ProcessingStage) -> None:
         Pipeline(name=stage.name, stages=[FilePartitioningStage(file_paths=files, files_per_partition=1), stage]).run(
-            XennaExecutor()
+            RayDataExecutor()
         )
 
     os.makedirs(args.out, exist_ok=True)
