@@ -30,6 +30,8 @@ The bundled [text_extraction_qwen_gemma_judges.yaml](cc_extract_example/text_ext
 
 Use `--checkpoint-path output/judge_checkpoint` to write Curator checkpoint metadata to a durable location. It is useful for normal pipeline recovery, but you should still inspect input and output counts after a run.
 
+Use `--endpoint http://host:port/v1` when the judge model is already served by an OpenAI-compatible server (for example a model that needs its own vLLM container). The runner then starts no server and sends requests to that URL; the YAML's `served_model_name` must match the name the server exposes.
+
 `run_llm_judge.py` is a thin CLI over `LLMJudgeWorkflow` (`nemo_curator/eval/llm_judge/workflow.py`, importable as `from nemo_curator.eval.llm_judge import LLMJudgeWorkflow`). Each `--flag` above maps to a same-named constructor argument, so call it directly when you want to run a judge pass from your own script instead of the CLI (for example, as one step alongside other Curator workflows):
 
 ```python
