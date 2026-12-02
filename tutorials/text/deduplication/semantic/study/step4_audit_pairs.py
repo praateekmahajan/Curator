@@ -22,9 +22,9 @@ Main audit (default). Per variant, from the docs that would be removed at 0.95 (
   come from cells.parquet (post-stratification).
   A random --rejudge share (5%) of the pairs also goes to rejudge_input/, to be judged with thinking on every pair
   (judge/think.yaml); step 6 reports the non-thinking minus thinking gap.
-Confirmation audit (--confirm t [t ...] [--per-domain]): per variant (and domain) and threshold, a uniform draw of
-  --per-confirm removed docs (score >= t). Step 6 reports plain precision with a Wilson 95% interval for it: the
-  number to quote for a chosen threshold. Write it to its own --out.
+Confirmation audit (--confirm t [t ...] [--per-domain]): per variant and threshold, a uniform draw of --per-confirm
+  removed docs (score >= t), overall and (with --per-domain) per domain too. Step 6 reports plain precision with a
+  Wilson 95% interval for it: the number to quote for a chosen threshold. Write it to its own --out.
 
 Each drawn doc is judged against its max_id: the doc that would be kept. A pair drawn more than once is judged
 once. Documents are cut to --max-chars (head 3/4 + tail 1/4); the 100k default is ~25k tokens per document, so
@@ -80,11 +80,11 @@ def draw_main(sample: pd.DataFrame, variant: str, per_cell: int, seed: int) -> t
 
 
 def draw_confirm(sample: pd.DataFrame, thresholds: list[float], per_domain: bool, n: int, seed: int) -> pd.DataFrame:
-    """A uniform draw of n removed docs per threshold (and per domain)."""
+    """A uniform draw of n removed docs per threshold, overall and (with per_domain) per domain."""
     parts = []
     for t in thresholds:
         removed = sample[sample["score"] >= t]
-        for domain, group in removed.groupby("domain") if per_domain else [("all", removed)]:
+        for domain, group in [("all", removed), *(removed.groupby("domain") if per_domain else [])]:
             parts.append(group.sample(min(n, len(group)), random_state=seed).assign(threshold=t, stratum=str(domain)))
     return pd.concat(parts).assign(audit="confirm", cell=-1, band=-1, weight=1.0)
 

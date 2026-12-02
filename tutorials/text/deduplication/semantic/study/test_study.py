@@ -113,6 +113,7 @@ def test_confirm_draws_are_uniform_per_threshold_and_domain() -> None:
     drawn = draw_confirm(sample, [0.97, 0.99], per_domain=True, n=10, seed=0)
     assert drawn.groupby(["threshold", "stratum"]).size().eq(10).all()
     assert (drawn["score"] >= drawn["threshold"]).all()
+    assert set(drawn["stratum"]) == {"all", "0", "1"}
     assert set(draw_confirm(sample, [0.97], per_domain=False, n=10, seed=0)["stratum"]) == {"all"}
 
 
@@ -262,7 +263,7 @@ def test_report_end_to_end(tmp_path, monkeypatch) -> None:  # noqa: ANN001
     for name in ("curves", "operating_points", "recommendations", "shift", "confirmation", "judge_gap"):
         assert len(pd.read_csv(audit / f"{name}.csv"))
     confirmation = pd.read_csv(audit / "confirmation.csv")
-    assert set(confirmation["domain"].astype(str)) == {"0", "1", "2"}  # per-domain draws reported per domain
+    assert set(confirmation["domain"].astype(str)) == {"all", "0", "1", "2"}  # overall + per domain
 
 
 def test_fetch_texts_maps_ids_to_rows_of_their_source_file(tmp_path, monkeypatch) -> None:  # noqa: ANN001
