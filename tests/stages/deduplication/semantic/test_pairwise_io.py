@@ -114,3 +114,24 @@ class TestClusterWiseFilePartitioningStage:
 
         assert result[2]._metadata == {"centroid_id": 2, "filetype": "parquet"}
         assert result[2].data == [str(centroid_2_dir)]
+
+
+@pytest.mark.gpu  # TODO : Remove this once we figure out how to import semantic on CPU
+def test_largest_centroids_first_and_resume_skips_complete_outputs(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    kmeans, done = tmp_path / "kmeans", tmp_path / "pairwise"
+    for centroid, size in ((0, 10), (1, 300), (2, 50), (3, 200)):
+        (kmeans / f"centroid={centroid}").mkdir(parents=True)
+        (kmeans / f"centroid={centroid}" / "part.parquet").write_bytes(b"x" * size)
+    done.mkdir()
+    pq.write_table(pa.table({"id": [1]}), done / "cluster_1.parquet")  # finished
+    (done / "cluster_3.parquet").write_bytes(b"PAR1 truncated")  # interrupted write: no valid footer
+
+    def centroids(stage: ClusterWiseFilePartitioningStage) -> list[int]:
+        stage.setup()
+        return [task._metadata["centroid_id"] for task in stage.process(EmptyTask(dataset_name="t", data=None))]
+
+    assert centroids(ClusterWiseFilePartitioningStage(str(kmeans))) == [1, 3, 2, 0]
+    assert centroids(ClusterWiseFilePartitioningStage(str(kmeans), done_path=str(done))) == [3, 2, 0]

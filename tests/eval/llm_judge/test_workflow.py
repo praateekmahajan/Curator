@@ -281,6 +281,17 @@ def test_workflow_run_builds_pipeline_and_returns_result(monkeypatch: pytest.Mon
     assert result.get_metadata("total_time") >= 0
 
 
+def test_workflow_run_uses_given_endpoint_without_starting_a_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured, _result = _run_workflow_with_fakes(
+        monkeypatch, tmp_path, workflow_kwargs={"endpoint": "http://localhost:8000/v1"}
+    )
+
+    assert captured["endpoint"] == "http://localhost:8000/v1"
+    assert "server_stopped" not in captured
+
+
 def test_workflow_run_builds_language_filter_stage_when_configured(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -369,6 +380,7 @@ def _run_workflow_with_fakes(
 
     def fake_builder(*args: object, **kwargs: object) -> tuple[str, list[str]]:  # noqa: ARG001
         captured["builder_judges"].append([judge["name"] for judge in kwargs["judges"]])
+        captured["endpoint"] = kwargs["endpoint"]
         return "builder", ["provider"]
 
     def fake_build_pipeline(**kwargs: object) -> FakePipeline:
@@ -394,5 +406,5 @@ def _run_workflow_with_fakes(
     try:
         result = workflow.run()
     finally:
-        assert captured.get("server_stopped") is True
+        assert captured.get("server_stopped") is (None if workflow.endpoint else True)
     return captured, result

@@ -142,6 +142,13 @@ def pairwise_cosine_similarity_batched(
     )
 
 
+# Upper bound on the N x B similarity workspace (~68 GB in fp16). A 50M-row cluster at B=1024 would need 102 GB; above
+# this bound fewer query columns are computed per batch (results are identical, only the batching changes). Keep it
+# generous: every batch rereads the cluster's N x D candidates, so a narrow B makes very large clusters much slower.
+MAX_WORKSPACE_ELEMENTS = 1 << 35
+MIN_BATCH_COLUMNS = 64
+
+
 def max_similarity_to_ranked_prefix(
     candidates: "torch.Tensor",
     queries: "torch.Tensor",
@@ -165,8 +172,9 @@ def max_similarity_to_ranked_prefix(
     if not num_queries:
         return cp.asarray(max_similarity), cp.asarray(max_indices)
 
-    batch_size = min(batch_size, num_queries)
     host_lengths = prefix_lengths.cpu()  # batch bounds without a device sync per batch
+    longest = max(int(host_lengths[-1]), 1)
+    batch_size = min(batch_size, num_queries, max(MIN_BATCH_COLUMNS, MAX_WORKSPACE_ELEMENTS // longest))
     workspace = torch.empty((int(host_lengths[-1]), batch_size), dtype=queries.dtype, device=queries.device)
 
     for start_idx in range(0, num_queries, batch_size):
@@ -506,6 +514,8 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
     random_seed: int = 42
     compute_dtype: PairwiseComputeDtype = "float32"
     n_probes: int = 1
+    # Skip clusters whose output already exists (resume an interrupted run)
+    resume: bool = False
 
     def __post_init__(self):
         """Initialize parent class after dataclass initialization."""
@@ -541,6 +551,7 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
             ClusterWiseFilePartitioningStage(
                 input_path=self.input_path,
                 storage_options=self.read_kwargs.get("storage_options") if self.read_kwargs else None,
+                done_path=self.output_path if self.resume else None,
             ),
             PairwiseCosineSimilarityStage(
                 id_field=self.id_field,

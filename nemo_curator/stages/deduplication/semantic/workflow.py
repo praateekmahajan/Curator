@@ -113,6 +113,7 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
         kmeans_embedding_output_dtype: KMeansEmbeddingOutputDtype = "float16",
         n_probes: int = 1,
         probe_distance_ratio: float | None = 1.05,
+        stages: Literal["all", "kmeans", "pairwise"] = "all",
     ):
         """
         Initialize the semantic deduplication workflow.
@@ -157,6 +158,9 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
                 Requires a ranking that includes ``id_field`` (the default ``"hard"``/``"easy"`` rankings do).
             probe_distance_ratio: Skip a copy whose centroid is farther than this times the row's distance to its own
                 centroid (1.05 drops 8-14% of copies on g600 at no measurable recall cost). None always copies.
+            stages: "all" runs KMeans then Pairwise. "kmeans" runs KMeans only, e.g. to size the Pairwise job from the
+                cluster sizes. "pairwise" runs Pairwise on an existing KMeans output without clearing anything, and
+                skips clusters whose Pairwise output is already complete (resumes an interrupted run).
 
             # Duplicate identification parameters (optional)
             eps: Epsilon value for duplicate identification
@@ -210,6 +214,10 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
         self.pairwise_batch_size = pairwise_batch_size
         self.n_probes = n_probes
         self.probe_distance_ratio = probe_distance_ratio
+        if stages not in {"all", "kmeans", "pairwise"}:
+            msg = f"stages must be 'all', 'kmeans' or 'pairwise', got {stages!r}"
+            raise ValueError(msg)
+        self.stages = stages
 
         # Duplicate identification parameters
         self.eps = eps
@@ -347,6 +355,7 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
             compute_dtype=self.pairwise_compute_dtype,
             pairwise_batch_size=self.pairwise_batch_size,
             n_probes=self.n_probes,
+            resume=self.stages == "pairwise",
             verbose=self.verbose,
             which_to_keep=self.which_to_keep,
             sim_metric=self.distance_metric,
@@ -398,7 +407,7 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
         logger.info(f"Random state: {self.random_state}")
         logger.info("=" * 60)
 
-    def run(
+    def run(  # noqa: C901, PLR0915
         self, kmeans_executor: BaseExecutor | None = None, pairwise_executor: BaseExecutor | None = None
     ) -> WorkflowRunResult:
         """
@@ -420,25 +429,26 @@ class SemanticDeduplicationWorkflow(WorkflowBase):
         pairwise_executor = pairwise_executor or XennaExecutor()
 
         try:
-            # Setup
-            self._setup_directories()
+            # Setup (a pairwise-only run keeps the KMeans output and any finished Pairwise output)
+            if self.stages != "pairwise":
+                self._setup_directories()
             self._log_configuration(pairwise_executor)
 
             # Stage 1: K-means clustering
-            kmeans_start_time = time.time()
-            kmeans_results = self._run_kmeans_stage(kmeans_executor)
-            kmeans_end_time = time.time()
-            kmeans_time = kmeans_end_time - kmeans_start_time
-            workflow_result.add_pipeline_tasks("kmeans", kmeans_results)
+            kmeans_time, pairwise_time, pairwise_results = 0.0, 0.0, []
+            if self.stages != "pairwise":
+                kmeans_start_time = time.time()
+                kmeans_results = self._run_kmeans_stage(kmeans_executor)
+                kmeans_time = time.time() - kmeans_start_time
+                workflow_result.add_pipeline_tasks("kmeans", kmeans_results)
+                logger.success(f"K-means clustering completed in {kmeans_time:.2f} seconds")
             workflow_result.add_metadata("kmeans_time", kmeans_time)
 
-            logger.success(f"K-means clustering completed in {kmeans_time:.2f} seconds")
-
             # Stage 2: Pairwise similarity + duplicate identification
-            pairwise_start_time = time.time()
-            pairwise_results = self._run_pairwise_stage(pairwise_executor)
-            pairwise_end_time = time.time()
-            pairwise_time = pairwise_end_time - pairwise_start_time
+            if self.stages != "kmeans":
+                pairwise_start_time = time.time()
+                pairwise_results = self._run_pairwise_stage(pairwise_executor)
+                pairwise_time = time.time() - pairwise_start_time
             workflow_result.add_pipeline_tasks("pairwise", pairwise_results)
             workflow_result.add_metadata("pairwise_time", pairwise_time)
 
