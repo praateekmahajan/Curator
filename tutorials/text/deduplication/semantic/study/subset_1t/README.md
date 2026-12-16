@@ -13,5 +13,8 @@ with the threshold set to remove ~15% of tokens. Run from this directory with `s
 | `build_text.py` | Curator pipeline: the same rows (and ids, same order) with the source `text` and `markdown`. Restartable. |
 | `semdedup_subset.py` | Curator `SemanticDeduplicationWorkflow` on `curator_input`: 1000 clusters, 3 probes; keep order length decile, snapshot, length, id. |
 | `pick_threshold.py` | Threshold for ~15% token removal from the pairwise results; kept/removed ids; the shifted split and new 40/30/30 score cutoffs. |
+| `soft_edges.py` | Soft SemDedup, GPU: Curator `PairwiseStage(top_k=64, min_similarity=0.93)` over the same k-means output; each doc's top-64 neighbours per cluster, home-cluster and probe edges kept separately (`via_probe`). |
+| `soft_replay.py` | Soft SemDedup, CPU: Forge's sequential weighted rule (`weighted.py`) for every band config in `soft_configs.json`, for arm A3 (home cluster only, hashed order, as Jianxiao's A4 worker) and A4 (3 probes, reverse of the A1 keep order); `sweep.csv` per arm and removed ids for chosen configs. |
+| `soft_configs.json` | Band configs: A4 weights 10/7/1.5 (x2, drop 20); iso-risk triplets r = 0.25..0.55 from the 1T audit and the r = 0.2 triplet shifted by 0..-0.02, each with and without a cap of 2 weak edges. |
 
 Paths, sizes and results: `tmp_ai_agent/semdedup-1t-subset/notes/HANDOFF.md`.

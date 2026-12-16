@@ -23,7 +23,8 @@ A removal is correct under (study.DEFINITIONS):
   lenient        + subset, when the removed doc is not longer than the kept one
   very_lenient   + revision
 
-Measures, from the main audit, for a slice of a variant (quality all / hm / low, domain all / each) and any t >= 0.95:
+Measures, from the main audit, for a slice of a variant (quality all / hm / low, domain all / each) and any t >= 0.95
+(--grid-start; set it to the lowest band edge when an extra --audit dir covers a lower range):
   removed_docs, removed_chars  share of the slice's docs / characters with score >= t (step 3 sample)
   precision                    weighted share correct among the draws with score >= t; false-removal rate =
                                1 - precision
@@ -53,6 +54,8 @@ When some pairs still need the tie-break, they are written to <dir>/tiebreak_inp
 judge/think.yaml into <dir>/judged_think/ and rerun this step).
 
     python step6_report.py --runs $OUT/runs --audit $OUT/audit [--confirm $OUT/confirm]
+    # with a lower range audited by step 4 --band-edges 0.93 0.935 0.94 0.945 --max-score 0.95 --out $OUT/audit_093:
+    python step6_report.py --runs $OUT/runs --audit $OUT/audit $OUT/audit_093 --grid-start 0.93
 """
 
 import argparse
@@ -63,7 +66,12 @@ import numpy as np
 import pandas as pd
 from study import BAND_EDGES, DEFINITIONS, DOMAINS
 
-GRID = np.round(BAND_EDGES[0] + 0.0005 * np.arange(round((1 - BAND_EDGES[0]) / 0.0005)), 4)  # 0.95 .. 0.9995
+
+
+def grid(start: float = BAND_EDGES[0]) -> np.ndarray:
+    """Thresholds every 0.0005 from start (default 0.95) to 0.9995."""
+    return np.round(start + 0.0005 * np.arange(round((1 - start) / 0.0005)), 4)
+
 QUALITY = {"all": None, "hm": 1, "low": 0}
 
 
@@ -129,25 +137,25 @@ def judged_only(draws: pd.DataFrame) -> pd.DataFrame:
     return draws[draws["type"].notna() & (draws["type"] != "unsure")]
 
 
-def curve(draws: pd.DataFrame, sample: pd.DataFrame) -> pd.DataFrame:
-    """Every measure on GRID for one slice: main-audit draws (weighted for the slice) and step 3 sample."""
+def curve(draws: pd.DataFrame, sample: pd.DataFrame, thresholds: np.ndarray) -> pd.DataFrame:
+    """Every measure on `thresholds` for one slice: main-audit draws (weighted for the slice) and step 3 sample."""
     score = sample["score"].fillna(-1).to_numpy()
-    removed = tail_sum(score, np.ones(len(score)), GRID)
+    removed = tail_sum(score, np.ones(len(score)), thresholds)
     out = pd.DataFrame(
         {
-            "threshold": GRID,
+            "threshold": thresholds,
             "removed_docs": removed / max(len(score), 1),
-            "removed_chars": tail_sum(score, sample["char_len"], GRID) / max(sample["char_len"].sum(), 1),
-            "keeper_low": tail_sum(score, sample["keeper_hm"] == 0, GRID) / np.maximum(removed, 1),
+            "removed_chars": tail_sum(score, sample["char_len"], thresholds) / max(sample["char_len"].sum(), 1),
+            "keeper_low": tail_sum(score, sample["keeper_hm"] == 0, thresholds) / np.maximum(removed, 1),
         }
     )
     judged = judged_only(draws)
     drawn, weight = judged["score"].to_numpy(), judged["weight"].to_numpy()
-    out["n_judged"] = tail_sum(drawn, np.ones(len(drawn)), GRID)
-    weighted = tail_sum(drawn, weight, GRID)
+    out["n_judged"] = tail_sum(drawn, np.ones(len(drawn)), thresholds)
+    weighted = tail_sum(drawn, weight, thresholds)
     for definition in DEFINITIONS:
         ok = correct(judged["type"], judged["len_1"], judged["len_2"], definition).to_numpy()
-        hits = tail_sum(drawn, weight * ok, GRID)
+        hits = tail_sum(drawn, weight * ok, thresholds)
         out[f"precision_{definition}"] = np.where(out["n_judged"] > 0, hits / np.maximum(weighted, 1e-12), np.nan)
         out[f"recall_{definition}"] = hits / max((weight * ok).sum(), 1e-12)
     return out
@@ -211,7 +219,11 @@ def all_curves(
             if quality == "low" and variant.endswith("-post"):
                 continue
             for domain in ["all", *sorted(sample["domain"].unique())]:
-                c = curve(slice_draws(mine, my_cells, quality, domain), slice_frame(sample, quality, domain))
+                c = curve(
+                    slice_draws(mine, my_cells, quality, domain),
+                    slice_frame(sample, quality, domain),
+                    grid(args.grid_start),
+                )
                 key = {"variant": variant, "quality": quality, "domain": domain}
                 curves.append(c.assign(**key))
                 named = [
@@ -398,7 +410,14 @@ def judge_gap_rows(audit: str, draws: pd.DataFrame) -> pd.DataFrame:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runs", required=True, help="step 2 --out (holds <variant>/sample.parquet)")
-    parser.add_argument("--audit", required=True, help="step 4 --out of the main audit")
+    parser.add_argument(
+        "--audit",
+        nargs="+",
+        required=True,
+        help="step 4 --out of the main audit; more dirs add disjoint score ranges (step 4 --max-score). "
+        "Outputs go to the first.",
+    )
+    parser.add_argument("--grid-start", type=float, default=BAND_EDGES[0], help="lowest threshold reported")
     parser.add_argument("--confirm", nargs="*", default=[], help="step 4 --out of confirmation audits")
     parser.add_argument("--definition", default="template", choices=list(DEFINITIONS), help="for report.md")
     parser.add_argument(
@@ -410,10 +429,17 @@ def main() -> None:
     parser.add_argument("--min-removal", type=float, default=0.01, help="skip a domain that would lose less")
     parser.add_argument("--min-judged", type=int, default=30, help="judged pairs needed above a threshold")
     args = parser.parse_args()
-    d, out = args.definition, args.audit
+    d, out = args.definition, args.audit[0]
 
-    draws = pd.read_parquet(f"{out}/draws.parquet").merge(labels(out), on="pair_id")
-    cells = pd.read_parquet(f"{out}/cells.parquet")
+    # Cell ids restart in every audit dir: offset them so the dirs' cells stay distinct.
+    draws, cells, offset = [], [], 0
+    for path in args.audit:
+        draws.append(pd.read_parquet(f"{path}/draws.parquet").merge(labels(path), on="pair_id"))
+        cells.append(pd.read_parquet(f"{path}/cells.parquet"))
+        draws[-1]["cell"] += offset
+        cells[-1]["cell"] += offset
+        offset = int(cells[-1]["cell"].max()) + 1
+    draws, cells = pd.concat(draws, ignore_index=True), pd.concat(cells, ignore_index=True)
     samples = {v: pd.read_parquet(f"{args.runs}/{v}/sample.parquet") for v in sorted(draws["variant"].unique())}
     confirm = [pd.read_parquet(f"{c}/draws.parquet").merge(labels(c), on="pair_id") for c in args.confirm]
 

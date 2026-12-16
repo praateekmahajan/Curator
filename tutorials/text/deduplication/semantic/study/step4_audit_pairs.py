@@ -66,10 +66,22 @@ def cell_keys(variant: str) -> list[str]:
     return keys
 
 
-def draw_main(sample: pd.DataFrame, variant: str, per_cell: int, seed: int) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """--per-cell random docs per cell, weighted to the cell size; and each cell's docs per domain x quality."""
-    flagged = sample[sample["score"] >= BAND_EDGES[0]]
-    flagged = flagged.assign(band=band_of(flagged["score"].to_numpy()))
+def draw_main(  # noqa: PLR0913
+    sample: pd.DataFrame,
+    variant: str,
+    per_cell: int,
+    seed: int,
+    edges: list[float] = BAND_EDGES,
+    max_score: float | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """--per-cell random docs per cell, weighted to the cell size; and each cell's docs per domain x quality.
+
+    Docs with score in [edges[0], max_score) are drawn (no upper bound by default). A lower range audited later
+    (e.g. edges 0.93 .. 0.945, max_score 0.95) is disjoint from the default audit, and step 6 combines the two.
+    """
+    score = sample["score"]
+    flagged = sample[(score >= edges[0]) & (score < (np.inf if max_score is None else max_score))]
+    flagged = flagged.assign(band=band_of(flagged["score"].to_numpy(), edges))
     flagged["cell"] = flagged.groupby(cell_keys(variant)).ngroup()
     draws = flagged.sample(frac=1, random_state=seed).groupby("cell").head(per_cell)
     drawn, size = draws.groupby("cell").size(), flagged.groupby("cell").size()
@@ -103,6 +115,8 @@ def main() -> None:
     parser.add_argument("--out", required=True)
     parser.add_argument("--variants", nargs="+", default=VARIANTS, choices=VARIANTS)
     parser.add_argument("--per-cell", type=int, default=1, help="main audit: docs per cluster x band (x quality)")
+    parser.add_argument("--band-edges", type=float, nargs="+", default=BAND_EDGES, help="main audit: cosine bands")
+    parser.add_argument("--max-score", type=float, help="main audit: draw only scores below this (a lower range)")
     parser.add_argument("--rejudge", type=float, default=0.05, help="main audit: share of pairs re-judged thinking")
     parser.add_argument("--confirm", type=float, nargs="+", help="confirmation audit at these thresholds")
     parser.add_argument("--per-domain", action="store_true", help="confirmation audit: draw per domain too")
@@ -111,6 +125,8 @@ def main() -> None:
     parser.add_argument("--rows-per-file", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
+    if sorted(set(args.band_edges)) != args.band_edges:
+        parser.error("--band-edges must be strictly increasing")
 
     draws, cells = [], []
     for v in args.variants:
@@ -120,7 +136,7 @@ def main() -> None:
                 draw_confirm(sample, args.confirm, args.per_domain, args.per_confirm, args.seed).assign(variant=v)
             )
         else:
-            d, c = draw_main(sample, v, args.per_cell, args.seed)
+            d, c = draw_main(sample, v, args.per_cell, args.seed, args.band_edges, args.max_score)
             draws.append(d.assign(variant=v, stratum="all"))
             cells.append(c.assign(variant=v))
     draws = pd.concat(draws, ignore_index=True)

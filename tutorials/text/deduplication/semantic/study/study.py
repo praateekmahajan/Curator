@@ -81,6 +81,6 @@ def hash_sample_mask(ids: np.ndarray, rate: float) -> np.ndarray:
     return ((mixed >> 32) & 0xFFFFFFFF) < int(rate * 2**32)
 
 
-def band_of(score: np.ndarray) -> np.ndarray:
+def band_of(score: np.ndarray, edges: list[float] = BAND_EDGES) -> np.ndarray:
     """Index of the band a cosine falls in (-1 below the first edge)."""
-    return np.searchsorted(BAND_EDGES, score, side="right") - 1
+    return np.searchsorted(edges, score, side="right") - 1

@@ -23,7 +23,7 @@ import pyarrow.parquet as pq
 from corpus_26snap import _read_rows, decode_rank_key
 from step1_prepare import add_derived, compute_cutoffs
 from step4_audit_pairs import draw_confirm, draw_main, truncate
-from step6_report import at_precision, at_removal, correct, curve, resolve, slice_draws, wilson
+from step6_report import at_precision, at_removal, correct, curve, grid, resolve, slice_draws, wilson
 from study import BAND_EDGES, band_of, hash_sample_filter, hash_sample_mask
 
 
@@ -98,6 +98,11 @@ def test_main_audit_draws_one_doc_per_cluster_band_quality() -> None:
     post, _ = draw_main(sample[sample["hm"] == 1], "global-post", per_cell=1, seed=0)
     assert len(post) == 20  # no quality split after filtering
 
+    # a lower range: only [0.93, 0.95) is drawn, disjoint from the default audit above
+    low = pd.concat([sample, sample.assign(score=0.94)], ignore_index=True)
+    lower, _ = draw_main(low, "global-pre", per_cell=1, seed=0, edges=[0.93, 0.945], max_score=0.95)
+    assert len(lower) == 20 and (lower["score"] == 0.94).all() and (lower["band"] == 0).all()
+
 
 def test_slice_weights_are_post_stratified() -> None:
     # cell 0 holds 3 docs of domain 0 and 1 of domain 1; one doc was drawn from it
@@ -148,7 +153,7 @@ def test_curve_weights_precision_recall_and_removal() -> None:
         }
     )
     sample = pd.DataFrame({"score": [0.951] * 90 + [0.9995] * 10, "char_len": 1, "keeper_hm": 1})
-    c = curve(draws, sample).set_index("threshold")
+    c = curve(draws, sample, grid()).set_index("threshold")
     assert abs(c.loc[0.95, "precision_strict"] - 0.1) < 1e-9
     assert c.loc[0.999, "precision_strict"] == 1.0
     assert c.loc[0.95, "recall_strict"] == 1.0
@@ -174,7 +179,7 @@ def test_recall_is_relative_to_the_duplicates_flagged_at_095() -> None:
         }
     )
     sample = pd.DataFrame({"score": [0.951, 0.9995], "char_len": 1, "keeper_hm": 1})
-    c = curve(draws, sample).set_index("threshold")
+    c = curve(draws, sample, grid()).set_index("threshold")
     assert c.loc[0.95, "recall_strict"] == 1.0
     assert abs(c.loc[0.9995, "recall_strict"] - 0.25) < 1e-9
     assert abs(c.loc[0.9995, "precision_strict"] - 10 / 15) < 1e-9
@@ -314,3 +319,19 @@ def test_corpus_2snap_read_and_fetch(tmp_path, monkeypatch) -> None:  # noqa: AN
 
     texts = corpus_2snap.fetch_texts(np.array([(1 << 32) | 1, 2])).set_index("id")["text"].to_dict()
     assert texts == {2: "CC-2013-20-2" * 3, (1 << 32) | 1: "CC-2025-26-1" * 2}
+
+
+def test_soft_replay_visit_rank() -> None:
+    """A4 arm visits in reverse of the A1 keep order (keeper last); A3 in the A4 worker's hashed order."""
+    from soft_replay import visit_rank  # subset_1t/ on PYTHONPATH
+
+    docs = {
+        "id": np.arange(5),
+        "ldec": np.array([9, 9, 9, 9, 0], dtype=np.int8),
+        "snapshot": np.array([25, 25, 25, 3, 25], dtype=np.int8),
+        "char_len": np.array([100, 500, 500, 900, 900]),
+    }
+    # A1 keeps first: ldec, snapshot, char_len descending, id ascending -> 1, 2, 0, 3, 4
+    np.testing.assert_array_equal(np.argsort(visit_rank("a4", docs)), [4, 3, 0, 2, 1])
+    key = (docs["id"].astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15)) ^ np.uint64(0xA4A4A4A4)
+    np.testing.assert_array_equal(np.argsort(visit_rank("a3", docs)), np.argsort(key))

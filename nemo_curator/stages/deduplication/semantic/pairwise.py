@@ -197,6 +197,43 @@ def max_similarity_to_ranked_prefix(
     return cp.asarray(max_similarity), cp.asarray(max_indices)
 
 
+def top_k_neighbors(  # noqa: PLR0913
+    candidates: "torch.Tensor",
+    queries: "torch.Tensor",
+    k: int,
+    min_similarity: float,
+    batch_size: int = 1024,
+    self_offset: int | None = None,
+) -> tuple["cp.ndarray", "cp.ndarray", "cp.ndarray"]:
+    """Each query's ``k`` most similar candidates with similarity strictly above ``min_similarity``.
+
+    Returns ``(query_index, candidate_index, similarity)`` for every kept pair. With ``self_offset``, query ``i``
+    is candidate ``self_offset + i`` and never matches itself. This is the neighbour list of the A4 soft-dedup
+    worker (per-row top-M within a cluster, ``sim > SIM_MIN``); the union of both directions is the edge set.
+    """
+    validate_pairwise_batch_size(batch_size)
+    num_candidates = len(candidates)
+    k = min(k, num_candidates - (self_offset is not None))
+    if k <= 0 or not len(queries):
+        empty = cp.empty(0, dtype=cp.int64)
+        return empty, empty, cp.empty(0, dtype=cp.float32)
+    batch_size = min(batch_size, max(MIN_BATCH_COLUMNS, MAX_WORKSPACE_ELEMENTS // num_candidates))
+    query_index, candidate_index, similarity = [], [], []
+    for start in range(0, len(queries), batch_size):
+        end = min(start + batch_size, len(queries))
+        sim = queries[start:end] @ candidates.T
+        if self_offset is not None:
+            rows = torch.arange(end - start, device=sim.device)
+            sim[rows, rows + self_offset + start] = -torch.inf
+        values, columns = torch.topk(sim, k, dim=1)
+        keep = values > min_similarity
+        query_index.append(torch.arange(start, end, device=sim.device)[:, None].expand_as(columns)[keep])
+        candidate_index.append(columns[keep])
+        similarity.append(values[keep].float())
+        del sim, values, columns
+    return tuple(cp.asarray(torch.cat(parts)) for parts in (query_index, candidate_index, similarity))
+
+
 def validate_probe_ranking(ranking_strategy: RankingStrategy, id_field: str) -> None:
     """Multi-probe compares a row in several clusters, so every cluster must rank rows in one total order."""
     if ranking_strategy.strategy != "sort" or id_field not in ranking_strategy.metadata_cols:
@@ -257,6 +294,8 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
         write_kwargs: dict[str, Any] | None = None,
         compute_dtype: PairwiseComputeDtype = "float32",
         n_probes: int = 1,
+        top_k: int | None = None,
+        min_similarity: float = 0.0,
     ):
         """Initialize the pairwise cosine similarity stage.
 
@@ -272,7 +311,18 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
             write_kwargs: Kwargs for writing parquet files.
             n_probes: The KMeans ``n_probes``. With > 1, rows with ``is_probe`` set are copies of other clusters' rows;
                 own rows and copies are compared in both directions (copies are not compared with each other).
+            top_k: Write neighbour edges instead of each row's best ranked match: every row's ``top_k`` most similar
+                rows of its cluster with similarity above ``min_similarity`` (``id, neighbor_id, cosine_sim_score,
+                via_probe``; ``via_probe`` marks an edge with a probe copy on either side, and home-cluster and probe
+                edges are each a separate top-k). Ranking does not apply.
+                Input for ``weighted_removals``.
+            min_similarity: Edge floor for ``top_k`` (strict ``>``).
         """
+        if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1):
+            msg = f"top_k must be a positive integer or None, got {top_k!r}"
+            raise ValueError(msg)
+        self.top_k = top_k
+        self.min_similarity = min_similarity
         if n_probes > 1:
             validate_probe_ranking(ranking_strategy, id_field)
         self.n_probes = n_probes
@@ -415,6 +465,11 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
         torch.cuda.synchronize()
         conversion_time = time.perf_counter() - conversion_start
 
+        if self.top_k is not None:
+            return self._write_neighbors(
+                task, output_path, cluster_embeddings, probe_embeddings, own_ids, probe_ids, cluster_id
+            )
+
         # Compute pairwise similarities after any requested precision conversion.
         compute_start = time.perf_counter()
         resolved_batch_size = min(self.pairwise_batch_size, num_rows)
@@ -491,6 +546,54 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
         )
 
 
+    def _write_neighbors(  # noqa: PLR0913
+        self,
+        task: FileGroupTask,
+        output_path: str,
+        own: "torch.Tensor",
+        probes: "torch.Tensor | None",
+        own_ids: "cudf.Series",
+        probe_ids: "cudf.Series",
+        cluster_id: int,
+    ) -> FileGroupTask:
+        """Top-k of own rows among own rows (the home-cluster graph, ``via_probe`` False), and, with probes, of own
+        rows among probe rows and of probe rows among own rows (copies are not compared together). Each side keeps
+        its own top-k, so probe neighbours never crowd out home-cluster ones."""
+        compute_start = time.perf_counter()
+        sides = [(own, own, own_ids, own_ids, 0, False)]
+        if probes is not None:
+            sides += [(probes, own, own_ids, probe_ids, None, True), (own, probes, probe_ids, own_ids, None, True)]
+        frames = []
+        for candidates, queries, query_ids, candidate_ids, self_offset, via_probe in sides:
+            query, neighbor, similarity = top_k_neighbors(
+                candidates, queries, self.top_k, self.min_similarity, self.pairwise_batch_size, self_offset
+            )
+            frames.append(
+                cudf.DataFrame(
+                    {
+                        "id": query_ids.iloc[query].reset_index(drop=True),
+                        "neighbor_id": candidate_ids.iloc[neighbor].reset_index(drop=True),
+                        "cosine_sim_score": similarity,
+                        "via_probe": cp.full(len(query), via_probe, dtype=bool),
+                    }
+                )
+            )
+        edges = cudf.concat(frames, ignore_index=True)
+        torch.cuda.synchronize()
+        compute_time = time.perf_counter() - compute_start
+        write_start = time.perf_counter()
+        self.write_parquet(edges, output_path, storage_options=self.output_storage_options, index=False, **self.write_kwargs)
+        self._log_metrics(
+            {"pairwise_neighbor_time": compute_time, "pairwise_write_time": time.perf_counter() - write_start}
+        )
+        return FileGroupTask(
+            dataset_name=task.dataset_name,
+            _metadata={**task._metadata, "centroid_id": cluster_id},
+            _stage_perf=task._stage_perf,
+            data=[output_path],
+        )
+
+
 @dataclass
 class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
     """Pairwise similarity stage for semantic deduplication."""
@@ -514,6 +617,9 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
     random_seed: int = 42
     compute_dtype: PairwiseComputeDtype = "float32"
     n_probes: int = 1
+    # Neighbour edges instead of best matches (see PairwiseCosineSimilarityStage)
+    top_k: int | None = None
+    min_similarity: float = 0.0
     # Skip clusters whose output already exists (resume an interrupted run)
     resume: bool = False
 
@@ -564,5 +670,7 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
                 read_kwargs=self.read_kwargs,
                 write_kwargs=self.write_kwargs,
                 n_probes=self.n_probes,
+                top_k=self.top_k,
+                min_similarity=self.min_similarity,
             ),
         ]
