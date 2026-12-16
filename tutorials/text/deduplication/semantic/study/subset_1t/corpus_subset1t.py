@@ -14,16 +14,16 @@
 
 """Corpus adapter for the 1T subset (study step 4 --corpus subset1t): texts only.
 
-Subset ids map to the 26-snapshot doc_id through curator_input; the texts then come from the 26-snapshot source
-files (corpus_26snap.fetch_texts reads only the row groups it needs; the subset's text/ files have one row group
-each, so reading a few docs from them means reading whole files). Steps 1 and 2 are not run on this corpus
-(build_subset.py and semdedup_subset.py replace them), so only fetch_texts is defined.
+Texts come from the subset's own text/ copy (build_text.py: same ids as curator_input, with the source `markdown`,
+the field the 600M embedded). The 26-snapshot source files it was built from were replaced by a v2 regeneration
+(2026-12-04), so they are not read. text/ files have one row group each: a draw of a few thousand docs reads most of
+the markdown column (~2.4 TB), a few minutes. Steps 1 and 2 are not run on this corpus (build_subset.py and
+semdedup_subset.py replace them), so only fetch_texts is defined.
 """
 
 import numpy as np
 import pandas as pd
 import pyarrow.dataset as ds
-from corpus_26snap import fetch_texts as fetch_source_texts
 
 SUBSET = "/scratch/fsw/portfolios/nemotron/projects/nemotron_n4_pre/users/praateekm/datasets/semdedup/subset-1t-40-30-30"
 
@@ -31,10 +31,7 @@ SUBSET = "/scratch/fsw/portfolios/nemotron/projects/nemotron_n4_pre/users/praate
 def fetch_texts(ids: np.ndarray) -> pd.DataFrame:
     """id -> text (the embedded field, markdown)."""
     unique = np.unique(np.asarray(ids, dtype=np.int64))
-    doc_ids = (
-        ds.dataset(f"{SUBSET}/curator_input", format="parquet")
-        .to_table(columns=["id", "doc_id"], filter=ds.field("id").isin(unique))
-        .to_pandas()
+    table = ds.dataset(f"{SUBSET}/text", format="parquet").to_table(
+        columns=["id", "markdown"], filter=ds.field("id").isin(unique)
     )
-    texts = fetch_source_texts(doc_ids["doc_id"].to_numpy()).set_index("id")["text"]
-    return pd.DataFrame({"id": doc_ids["id"], "text": doc_ids["doc_id"].map(texts)})
+    return table.rename_columns(["id", "text"]).to_pandas()

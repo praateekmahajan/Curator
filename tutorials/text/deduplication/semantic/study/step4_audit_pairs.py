@@ -39,6 +39,8 @@ Writes <out>/:
 
     python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/audit
     python step4_audit_pairs.py --corpus 26snap --runs $OUT/runs --out $OUT/confirm --confirm 0.97 --per-domain
+    python step4_audit_pairs.py ... --out $OUT/audit_094 --band-edges 0.94 0.945 --max-score 0.95   (a lower range)
+    python step4_audit_pairs.py ... --out $OUT/audit_long --min-chars 16000   (long removed docs only)
 """
 
 import argparse
@@ -117,6 +119,7 @@ def main() -> None:
     parser.add_argument("--per-cell", type=int, default=1, help="main audit: docs per cluster x band (x quality)")
     parser.add_argument("--band-edges", type=float, nargs="+", default=BAND_EDGES, help="main audit: cosine bands")
     parser.add_argument("--max-score", type=float, help="main audit: draw only scores below this (a lower range)")
+    parser.add_argument("--min-chars", type=int, help="main audit: draw only removed docs longer than this (long-doc audit)")
     parser.add_argument("--rejudge", type=float, default=0.05, help="main audit: share of pairs re-judged thinking")
     parser.add_argument("--confirm", type=float, nargs="+", help="confirmation audit at these thresholds")
     parser.add_argument("--per-domain", action="store_true", help="confirmation audit: draw per domain too")
@@ -131,6 +134,8 @@ def main() -> None:
     draws, cells = [], []
     for v in args.variants:
         sample = pd.read_parquet(f"{args.runs}/{v}/sample.parquet")
+        if args.min_chars:
+            sample = sample[sample["char_len"] > args.min_chars]  # the audit then covers this sub-population
         if args.confirm:
             draws.append(
                 draw_confirm(sample, args.confirm, args.per_domain, args.per_confirm, args.seed).assign(variant=v)
