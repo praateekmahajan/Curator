@@ -230,7 +230,7 @@ def top_k_neighbors(  # noqa: PLR0913
             rows, columns = torch.nonzero(sim > min_similarity, as_tuple=True)
             values = sim[rows, columns]
         else:
-            values, columns = torch.topk(sim, k, dim=1)
+            values, columns = torch.topk(sim, k, dim=1, sorted=False)  # the same entries, unordered: less work
             keep = values > min_similarity
             rows, columns, values = keep.nonzero(as_tuple=True)[0], columns[keep], values[keep]
         query_index.append(rows + start)
@@ -318,8 +318,8 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
             n_probes: The KMeans ``n_probes``. With > 1, rows with ``is_probe`` set are copies of other clusters' rows;
                 own rows and copies are compared in both directions (copies are not compared with each other).
             min_similarity: Write neighbour edges instead of each row's best ranked match: every pair of rows of a
-                cluster with similarity above ``min_similarity`` (strict ``>``), written as ``id, neighbor_id,
-                cosine_sim_score, via_probe`` (``via_probe`` marks an edge with a probe copy on either side).
+                cluster with similarity above ``min_similarity`` (strict ``>``), written once per pair as ``id,
+                neighbor_id, cosine_sim_score, via_probe`` (``via_probe`` marks an edge with a probe copy on either side).
                 Ranking does not apply. Input for ``weighted_removals``.
             top_k: With ``min_similarity``, keep only each row's ``top_k`` most similar rows (home-cluster and probe
                 edges each a separate top-k); None keeps all pairs above the floor.
@@ -567,26 +567,46 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
     ) -> FileGroupTask:
         """Top-k of own rows among own rows (the home-cluster graph, ``via_probe`` False), and, with probes, of own
         rows among probe rows and of probe rows among own rows (copies are not compared together). Each side keeps
-        its own top-k, so probe neighbours never crowd out home-cluster ones."""
+        its own top-k, so probe neighbours never crowd out home-cluster ones. A pair found from both ends is written
+        once (``id``: the lower own row, or the own row of a probe edge), with its higher similarity."""
         compute_start = time.perf_counter()
-        sides = [(own, own, own_ids, own_ids, 0, False)]
-        if probes is not None:
-            sides += [(probes, own, own_ids, probe_ids, None, True), (own, probes, probe_ids, own_ids, None, True)]
-        frames = []
-        for candidates, queries, query_ids, candidate_ids, self_offset, via_probe in sides:
-            query, neighbor, similarity = top_k_neighbors(
+
+        def neighbors(candidates: "torch.Tensor", queries: "torch.Tensor", self_offset: int | None) -> list:
+            found = top_k_neighbors(
                 candidates, queries, self.top_k, self.min_similarity, self.pairwise_batch_size, self_offset
             )
+            return [torch.as_tensor(v) for v in found]
+
+        query, neighbor, similarity = neighbors(own, own, 0)
+        pairs = [(torch.minimum(query, neighbor), torch.maximum(query, neighbor), similarity, len(own), own_ids, False)]
+        if probes is not None:
+            own_query, probe_neighbor, own_similarity = neighbors(probes, own, None)
+            probe_query, own_neighbor, probe_similarity = neighbors(own, probes, None)
+            pairs.append(
+                (
+                    torch.cat([own_query, own_neighbor]),
+                    torch.cat([probe_neighbor, probe_query]),
+                    torch.cat([own_similarity, probe_similarity]),
+                    len(probes),
+                    probe_ids,
+                    True,
+                )
+            )
+        frames = []
+        for first, second, similarity, num_second, second_ids, via_probe in pairs:
+            key, inverse = torch.unique(first * num_second + second, return_inverse=True)
+            best = similarity.new_full((len(key),), -torch.inf).scatter_reduce_(0, inverse, similarity, "amax")
             frames.append(
                 cudf.DataFrame(
                     {
-                        "id": query_ids.iloc[query].reset_index(drop=True),
-                        "neighbor_id": candidate_ids.iloc[neighbor].reset_index(drop=True),
-                        "cosine_sim_score": similarity,
-                        "via_probe": cp.full(len(query), via_probe, dtype=bool),
+                        "id": own_ids.iloc[cp.asarray(key // num_second)].reset_index(drop=True),
+                        "neighbor_id": second_ids.iloc[cp.asarray(key % num_second)].reset_index(drop=True),
+                        "cosine_sim_score": cp.asarray(best),
+                        "via_probe": cp.full(len(key), via_probe, dtype=bool),
                     }
                 )
             )
+            del key, inverse, best
         edges = cudf.concat(frames, ignore_index=True)
         torch.cuda.synchronize()
         compute_time = time.perf_counter() - compute_start

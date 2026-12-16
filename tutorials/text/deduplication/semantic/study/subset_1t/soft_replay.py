@@ -21,6 +21,10 @@ Arms (same edges file, same rule, see nemo_curator/stages/deduplication/semantic
   a4  all edges (home + 3-probe clusters), visited in reverse of A1's keep order
       (ldec, snapshot, char_len descending, id ascending is kept first, so it is visited last)
 
+Clusters are replayed independently (one edge file each, in parallel), each in the global visit order restricted to
+its docs. A3: a doc's home edges all lie in its one home cluster, so this equals one replay of the whole graph. A4: a
+doc compared in several clusters (home + probes) is removed if any of them removes it, as A1 treats probe copies.
+
 Writes <out>/<arm>/sweep.csv (one row per config: docs and token shares removed, removed-token share of long docs,
 token share removed per quality bucket) and, for each --write config, <out>/<arm>/<config>/removed_ids/
 (id, doc_id, quality_bucket).
@@ -31,6 +35,7 @@ token share removed per quality bucket) and, for each --write config, <out>/<arm
 import argparse
 import glob
 import json
+import multiprocessing
 import os
 
 import numpy as np
@@ -58,6 +63,30 @@ def visit_rank(arm: str, docs: dict[str, np.ndarray]) -> np.ndarray:
     return rank
 
 
+RANK: dict[str, np.ndarray] = {}  # arm -> visit_rank; set before the worker pool forks (shared, read-only)
+CONFIGS: dict[str, WeightedPruningConfig] = {}
+
+
+def replay_cluster(path: str) -> dict[str, dict[str, np.ndarray]]:
+    """Removed ids (int32) of one cluster's edge file, per arm and config."""
+    edges = read_columns([path], ["id", "neighbor_id", "cosine_sim_score", "via_probe"])
+    for c in ("id", "neighbor_id"):
+        edges[c] = edges[c].astype(np.int32)  # ids < 2**31 (checked in main)
+    local = np.empty(len(next(iter(RANK.values()))), dtype=np.int32)  # id -> the cluster's node 0..n-1
+    out = {}
+    for arm, rank in RANK.items():
+        keep = ~edges["via_probe"] if arm == "a3" else slice(None)
+        a, b = edges["id"][keep], edges["neighbor_id"][keep]
+        nodes = np.unique(np.concatenate([a, b]))
+        nodes = nodes[np.argsort(rank[nodes])]  # numbered in visit order: the replay streams through its arrays
+        local[nodes] = np.arange(len(nodes), dtype=np.int32)
+        a, b, sim = unique_edges(local[a], local[b], edges["cosine_sim_score"][keep], len(nodes))
+        graph = ordered_graph(a.astype(np.int32), b.astype(np.int32), sim, np.arange(len(nodes)))
+        del a, b, sim
+        out[arm] = {name: nodes[weighted_removals(graph, c)].astype(np.int32) for name, c in CONFIGS.items()}
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sample", required=True)
@@ -67,6 +96,9 @@ def main() -> None:
     parser.add_argument("--arms", nargs="+", default=["a3", "a4"], choices=["a3", "a4"])
     parser.add_argument("--write", nargs="*", default=[], help="configs whose removed ids to write")
     parser.add_argument("--floor", type=float, default=0.93, help="soft_edges.py --floor the edges were built with")
+    parser.add_argument(
+        "--workers", type=int, default=8, help="clusters replayed at once; the largest (~1B edges) peak at ~100 GB each"
+    )
     args = parser.parse_args()
     out = args.out or f"{args.sample}/soft"
     with open(args.configs) as f:
@@ -85,7 +117,7 @@ def main() -> None:
 
     docs = read_columns(
         sorted(glob.glob(f"{args.sample}/curator_input/*.parquet")),
-        ["id", "doc_id", "quality_bucket", "char_len", "ldec", "snapshot"],
+        ["id", "quality_bucket", "char_len", "ldec", "snapshot"],
     )
     order = np.argsort(docs["id"], kind="stable")
     docs = {c: v[order] for c, v in docs.items()}
@@ -93,24 +125,32 @@ def main() -> None:
         msg = "ids are not 0..N-1"
         raise ValueError(msg)
     num_docs = len(order)
+    if num_docs >= 2**31:  # removed ids travel as int32
+        msg = f"{num_docs} docs: ids do not fit int32"
+        raise ValueError(msg)
     chars = docs["char_len"].astype(np.float64)  # token shares = char shares (fixed chars_per_token)
     bucket = docs["quality_bucket"]
     bucket_chars = np.bincount(bucket, weights=chars, minlength=len(NAMES))
 
-    # ponytail: all edges in memory (21 B/row); per-file dedup first if the full graph outgrows a CPU node.
-    edges = read_columns(
-        sorted(glob.glob(f"{args.edges or f'{args.sample}/soft/edges'}/**/*.parquet", recursive=True)),
-        ["id", "neighbor_id", "cosine_sim_score", "via_probe"],
-    )
+    RANK.update({arm: visit_rank(arm, docs) for arm in args.arms})
+    CONFIGS.update(configs)
+    files = glob.glob(f"{args.edges or f'{args.sample}/soft/edges'}/**/*.parquet", recursive=True)
+    removed = {arm: {name: [] for name in configs} for arm in args.arms}
+    with multiprocessing.get_context("fork").Pool(args.workers) as pool:  # largest clusters first: no long tail
+        for done, got in enumerate(pool.imap_unordered(replay_cluster, sorted(files, key=os.path.getsize)[::-1]), 1):
+            for arm, by_config in got.items():
+                for name, ids in by_config.items():
+                    removed[arm][name].append(ids)
+            if done % 50 == 0 or done == len(files):
+                print(f"replayed {done}/{len(files)} clusters", flush=True)
+    if args.write:
+        doc_id = read_columns(sorted(glob.glob(f"{args.sample}/curator_input/*.parquet")), ["doc_id"])["doc_id"][order]
     for arm in args.arms:
-        keep = ~edges["via_probe"] if arm == "a3" else slice(None)
-        a, b, sim = unique_edges(edges["id"][keep], edges["neighbor_id"][keep], edges["cosine_sim_score"][keep], num_docs)
-        graph = ordered_graph(a, b, sim, visit_rank(arm, docs))
-        print(f"{arm}: {len(a)} unique edges, {len(a) / num_docs:.3f} per doc", flush=True)
         os.makedirs(f"{out}/{arm}", exist_ok=True)
         rows = []
-        for name, config in configs.items():
-            gone = weighted_removals(graph, config)
+        for name in configs:
+            gone = np.zeros(num_docs, dtype=bool)
+            gone[np.concatenate(removed[arm].pop(name))] = True
             removed_chars = chars[gone].sum()
             by_bucket = np.bincount(bucket[gone], weights=chars[gone], minlength=len(NAMES)) / bucket_chars
             rows.append(
@@ -126,8 +166,10 @@ def main() -> None:
             )
             print(json.dumps(rows[-1]), flush=True)
             if name in args.write:
-                cols = ["id", "doc_id", "quality_bucket"]
-                write_parts({c: docs[c][gone] for c in cols}, f"{out}/{arm}/{name}/removed_ids")
+                write_parts(
+                    {"id": docs["id"][gone], "doc_id": doc_id[gone], "quality_bucket": bucket[gone]},
+                    f"{out}/{arm}/{name}/removed_ids",
+                )
         pd.DataFrame(rows).to_csv(f"{out}/{arm}/sweep.csv", index=False)
 
 

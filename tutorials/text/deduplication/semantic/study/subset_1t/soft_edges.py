@@ -53,6 +53,7 @@ def main() -> None:
             output_path=args.out or f"{args.sample}/soft/edges",
             ranking_strategy=RANKING,
             n_probes=args.n_probes,
+            compute_dtype="float16",  # as the A1 run and its audit: k-means stored fp16 embeddings, scores on the fp16 grid
             min_similarity=args.floor,
             top_k=args.top_k or None,
             resume=True,

@@ -589,6 +589,9 @@ class TestMultiProbe:
         np.testing.assert_allclose(similarity[x, y], edges["cosine_sim_score"], atol=1e-5)
         assert (edges["via_probe"] == (home[x] != home[y])).all()
         found = set(zip(np.minimum(x, y).tolist(), np.maximum(x, y).tolist()))
+        for cluster_file in (tmp_path / "edges").iterdir():  # a pair found from both ends is written once per cluster
+            pairs = np.sort(cudf.read_parquet(cluster_file)[["id", "neighbor_id"]].to_numpy(), axis=1)
+            assert len(np.unique(pairs, axis=0)) == len(pairs)
         reached = (home[:, None] == home[None]) | (probes[:, :, None] == home[None, None]).any(1)
         reached |= reached.T
         expected_pairs = {(p, q) for p, q in zip(*np.nonzero(np.triu(reached, k=1)))}
@@ -611,10 +614,12 @@ class TestMultiProbe:
         nearest = nearest[~nearest["via_probe"]]
         same_home = np.where((home[:, None] == home[None]) & ~np.eye(num_rows, dtype=bool), similarity, -np.inf)
         has_peer = np.isfinite(same_home).any(1)
-        assert sorted(row_of[nearest["id"]]) == sorted(np.nonzero(has_peer)[0])
-        np.testing.assert_allclose(
-            nearest["cosine_sim_score"], same_home.max(1)[row_of[nearest["id"]]], atol=1e-5
-        )
+        x, y = row_of[nearest["id"]], row_of[nearest["neighbor_id"]]
+        best = same_home.argmax(1)
+        expected_pairs = {(min(i, best[i]), max(i, best[i])) for i in np.nonzero(has_peer)[0].tolist()}
+        assert set(zip(np.minimum(x, y).tolist(), np.maximum(x, y).tolist())) == expected_pairs
+        assert len(nearest) == len(expected_pairs)
+        np.testing.assert_allclose(nearest["cosine_sim_score"], similarity[x, y], atol=1e-5)
 
 
 @pytest.mark.gpu
