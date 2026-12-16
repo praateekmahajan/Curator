@@ -452,16 +452,17 @@ class TestPairwiseCosineSimilarityStage:
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("k", [5, None])
 @pytest.mark.parametrize("batch_size", [1, 7, 64])
-def test_top_k_neighbors_matches_brute_force(batch_size: int) -> None:
+def test_top_k_neighbors_matches_brute_force(batch_size: int, k: int | None) -> None:
     rng = np.random.default_rng(0)
     x = rng.standard_normal((50, 8)).astype(np.float32)
     x /= np.linalg.norm(x, axis=1, keepdims=True)
-    k, floor = 5, 0.2
+    floor = 0.2
     q, c, s = (cp.asnumpy(v) for v in top_k_neighbors(torch.tensor(x).cuda(), torch.tensor(x).cuda(), k, floor, batch_size, 0))
     sim = x @ x.T
     np.fill_diagonal(sim, -np.inf)
-    top = np.argsort(-sim, axis=1)[:, :k]
+    top = np.argsort(-sim, axis=1)[:, : k or len(x)]
     expected = {(i, int(j)) for i in range(len(x)) for j in top[i] if sim[i, j] > floor}
     assert set(zip(q.tolist(), c.tolist())) == expected
     np.testing.assert_allclose(s, sim[q, c], atol=1e-5)
@@ -570,7 +571,7 @@ class TestMultiProbe:
         best = out.groupby("id")["cosine_sim_score"].max()
         np.testing.assert_allclose(best.loc[ids].to_numpy(), expected, atol=1e-5)
 
-        # Neighbour edges (top_k mode): with k above any cluster size and no floor, every compared pair is an edge,
+        # Neighbour edges, uncapped and with no floor: every compared pair is an edge,
         # found without probes exactly when both rows share a home cluster.
         edges_stage = PairwiseCosineSimilarityStage(
             id_field="id",
@@ -579,7 +580,6 @@ class TestMultiProbe:
             ranking_strategy=RankingStrategy.metadata_based(["rank", "id"]),
             pairwise_batch_size=16,
             n_probes=n_probes,
-            top_k=num_rows,
             min_similarity=-2.0,
         )
         for task in planner.process(EmptyTask(dataset_name="test", data=None, _metadata=None, _stage_perf=[])):

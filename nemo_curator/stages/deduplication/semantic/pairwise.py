@@ -200,12 +200,13 @@ def max_similarity_to_ranked_prefix(
 def top_k_neighbors(  # noqa: PLR0913
     candidates: "torch.Tensor",
     queries: "torch.Tensor",
-    k: int,
+    k: int | None,
     min_similarity: float,
     batch_size: int = 1024,
     self_offset: int | None = None,
 ) -> tuple["cp.ndarray", "cp.ndarray", "cp.ndarray"]:
-    """Each query's ``k`` most similar candidates with similarity strictly above ``min_similarity``.
+    """Each query's ``k`` most similar candidates with similarity strictly above ``min_similarity`` (all of them
+    when ``k`` is None, i.e. every pair above the floor as in Forge).
 
     Returns ``(query_index, candidate_index, similarity)`` for every kept pair. With ``self_offset``, query ``i``
     is candidate ``self_offset + i`` and never matches itself. This is the neighbour list of the A4 soft-dedup
@@ -213,7 +214,7 @@ def top_k_neighbors(  # noqa: PLR0913
     """
     validate_pairwise_batch_size(batch_size)
     num_candidates = len(candidates)
-    k = min(k, num_candidates - (self_offset is not None))
+    k = num_candidates if k is None else min(k, num_candidates - (self_offset is not None))
     if k <= 0 or not len(queries):
         empty = cp.empty(0, dtype=cp.int64)
         return empty, empty, cp.empty(0, dtype=cp.float32)
@@ -225,12 +226,17 @@ def top_k_neighbors(  # noqa: PLR0913
         if self_offset is not None:
             rows = torch.arange(end - start, device=sim.device)
             sim[rows, rows + self_offset + start] = -torch.inf
-        values, columns = torch.topk(sim, k, dim=1)
-        keep = values > min_similarity
-        query_index.append(torch.arange(start, end, device=sim.device)[:, None].expand_as(columns)[keep])
-        candidate_index.append(columns[keep])
-        similarity.append(values[keep].float())
-        del sim, values, columns
+        if k == num_candidates:  # uncapped: no top-k selection needed
+            rows, columns = torch.nonzero(sim > min_similarity, as_tuple=True)
+            values = sim[rows, columns]
+        else:
+            values, columns = torch.topk(sim, k, dim=1)
+            keep = values > min_similarity
+            rows, columns, values = keep.nonzero(as_tuple=True)[0], columns[keep], values[keep]
+        query_index.append(rows + start)
+        candidate_index.append(columns)
+        similarity.append(values.float())
+        del sim, values, columns, rows
     return tuple(cp.asarray(torch.cat(parts)) for parts in (query_index, candidate_index, similarity))
 
 
@@ -294,8 +300,8 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
         write_kwargs: dict[str, Any] | None = None,
         compute_dtype: PairwiseComputeDtype = "float32",
         n_probes: int = 1,
+        min_similarity: float | None = None,
         top_k: int | None = None,
-        min_similarity: float = 0.0,
     ):
         """Initialize the pairwise cosine similarity stage.
 
@@ -311,15 +317,18 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
             write_kwargs: Kwargs for writing parquet files.
             n_probes: The KMeans ``n_probes``. With > 1, rows with ``is_probe`` set are copies of other clusters' rows;
                 own rows and copies are compared in both directions (copies are not compared with each other).
-            top_k: Write neighbour edges instead of each row's best ranked match: every row's ``top_k`` most similar
-                rows of its cluster with similarity above ``min_similarity`` (``id, neighbor_id, cosine_sim_score,
-                via_probe``; ``via_probe`` marks an edge with a probe copy on either side, and home-cluster and probe
-                edges are each a separate top-k). Ranking does not apply.
-                Input for ``weighted_removals``.
-            min_similarity: Edge floor for ``top_k`` (strict ``>``).
+            min_similarity: Write neighbour edges instead of each row's best ranked match: every pair of rows of a
+                cluster with similarity above ``min_similarity`` (strict ``>``), written as ``id, neighbor_id,
+                cosine_sim_score, via_probe`` (``via_probe`` marks an edge with a probe copy on either side).
+                Ranking does not apply. Input for ``weighted_removals``.
+            top_k: With ``min_similarity``, keep only each row's ``top_k`` most similar rows (home-cluster and probe
+                edges each a separate top-k); None keeps all pairs above the floor.
         """
         if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1):
             msg = f"top_k must be a positive integer or None, got {top_k!r}"
+            raise ValueError(msg)
+        if top_k is not None and min_similarity is None:
+            msg = "top_k needs min_similarity (neighbour-edge mode)"
             raise ValueError(msg)
         self.top_k = top_k
         self.min_similarity = min_similarity
@@ -465,7 +474,7 @@ class PairwiseCosineSimilarityStage(ProcessingStage[FileGroupTask, FileGroupTask
         torch.cuda.synchronize()
         conversion_time = time.perf_counter() - conversion_start
 
-        if self.top_k is not None:
+        if self.min_similarity is not None:
             return self._write_neighbors(
                 task, output_path, cluster_embeddings, probe_embeddings, own_ids, probe_ids, cluster_id
             )
@@ -618,8 +627,8 @@ class PairwiseStage(CompositeStage[EmptyTask, FileGroupTask]):
     compute_dtype: PairwiseComputeDtype = "float32"
     n_probes: int = 1
     # Neighbour edges instead of best matches (see PairwiseCosineSimilarityStage)
+    min_similarity: float | None = None
     top_k: int | None = None
-    min_similarity: float = 0.0
     # Skip clusters whose output already exists (resume an interrupted run)
     resume: bool = False
 

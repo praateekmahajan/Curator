@@ -14,9 +14,10 @@
 
 """Soft SemDedup, step 1 (GPU): the neighbour graph of the 1T sample, from the A1 run's k-means output.
 
-Each doc's top-k most similar docs of every cluster it is compared in (its own, and with 3 probes those it is copied
-to or that are copied to it), with cosine > --floor: Curator PairwiseStage(top_k=...). Edges carry `via_probe`, so
-one graph serves both soft arms (A3: home-cluster edges only; A4: all). soft_replay.py applies the weighted rule.
+Each doc's top-k (or, with --top-k 0, all) most similar docs of every cluster it is compared in (its own, and with
+3 probes those it is copied to or that are copied to it), with cosine > --floor: Curator
+PairwiseStage(min_similarity=..., top_k=...). Edges carry `via_probe`, so one graph serves both soft arms (A3:
+home-cluster edges only; A4: all). soft_replay.py applies the weighted rule.
 
     python soft_edges.py --sample <sample> [--top-k 64 --floor 0.93] [--input <dir of centroid=*>]
 """
@@ -36,7 +37,9 @@ def main() -> None:
     parser.add_argument("--sample", required=True)
     parser.add_argument("--input", help="k-means output (default <sample>/semdedup/kmeans_results)")
     parser.add_argument("--out", help="default <sample>/soft/edges")
-    parser.add_argument("--top-k", type=int, default=64, help="neighbours per doc and cluster (A4: 64)")
+    parser.add_argument(
+        "--top-k", type=int, default=64, help="per doc and cluster (A4: 64); 0 = all (Forge)"
+    )
     parser.add_argument("--floor", type=float, default=0.93, help="edge floor, strict > (A4: SIM_MIN)")
     parser.add_argument("--n-probes", type=int, default=3, help="as the A1 k-means run")
     args = parser.parse_args()
@@ -50,8 +53,8 @@ def main() -> None:
             output_path=args.out or f"{args.sample}/soft/edges",
             ranking_strategy=RANKING,
             n_probes=args.n_probes,
-            top_k=args.top_k,
             min_similarity=args.floor,
+            top_k=args.top_k or None,
             resume=True,
         )
     )
