@@ -1,0 +1,40 @@
+# Relation-type judge, run on every pair: DeepSeek-V4.1-Flash without thinking, both document orders.
+# Step 6 keeps a type only when both orders agree; disagreements go to think.yaml.
+# The model is served outside Curator (its own vLLM container): pass --endpoint to run_llm_judge.py.
+models:
+  - alias: judge
+    model: dsv4
+    served_model_name: dsv4  # vllm serve --served-model-name
+    inference_parameters:
+      temperature: 0.0
+      max_tokens: 1024
+      timeout: 600
+      max_parallel_requests: 256
+      extra_body:
+        chat_template_kwargs:
+          thinking: false
+
+execution:
+  stages:
+    - name: relation
+      judges:
+        - &relation
+          name: relation_ab  # text_1 (removed doc) shown first
+          system_prompt_path: system.jinja
+          prompt_path: pair_ab.jinja
+          scores:
+            - name: type
+              description: How the two documents relate (section 2 of the instructions; first type that fits).
+              options:
+                exact: The useful content is word-for-word identical.
+                near_exact: The same useful content; differences are only formatting, boilerplate, timestamps or light rewording.
+                template: Same layout and sentences; only slot values (names, places, numbers, prices, dates, IDs) differ.
+                subset: One contains essentially all of the other's useful content and adds substantial content.
+                revision: Two versions of the same document; each has content the other lacks.
+                partial_overlap: A substantial shared passage, but each is mostly its own content.
+                same_topic_distinct: Same subject, written independently, no substantial shared text.
+                distinct: Unrelated, or only boilerplate is shared.
+                unsure: Cannot tell from the visible text.
+        - <<: *relation
+          name: relation_ba  # text_2 (kept doc) shown first
+          prompt_path: pair_ba.jinja

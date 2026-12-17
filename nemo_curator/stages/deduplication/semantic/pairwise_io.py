@@ -14,6 +14,8 @@
 
 from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from loguru import logger
 
 from nemo_curator.backends.base import WorkerMetadata
@@ -39,16 +41,19 @@ class ClusterWiseFilePartitioningStage(ProcessingStage[EmptyTask, FileGroupTask]
         self,
         input_path: str,
         storage_options: dict[str, Any] | None = None,
+        done_path: str | None = None,
     ):
         """Initialize the partitioning stage.
 
         Args:
             input_path: Path to the kmeans output directory containing centroid partitions
             storage_options: Storage options for reading files
-            limit: Maximum number of partitions to process
+            done_path: Pairwise output directory; centroids whose ``cluster_<id>.parquet`` there is complete are
+                skipped (resuming an interrupted run). None processes every centroid.
         """
         self.input_path = input_path
         self.storage_options = storage_options
+        self.done_path = done_path
         self.name = "pairwise_file_partitioning"
         self.resources = Resources(cpus=0.5)
         self.fs: AbstractFileSystem | None = None
@@ -66,6 +71,15 @@ class ClusterWiseFilePartitioningStage(ProcessingStage[EmptyTask, FileGroupTask]
 
     def num_workers(self) -> int | None:
         return 1
+
+    def _is_complete(self, path: str) -> bool:
+        """A Parquet file exists and its footer reads (an interrupted write leaves no valid footer)."""
+        try:
+            with self.fs.open(path, "rb") as f:
+                pq.read_metadata(f)
+        except (FileNotFoundError, OSError, pa.ArrowInvalid):
+            return False
+        return True
 
     def process(self, _: EmptyTask) -> list[FileGroupTask]:
         """Process the EmptyTask to create PairwiseFileGroupTasks.
@@ -92,10 +106,18 @@ class ClusterWiseFilePartitioningStage(ProcessingStage[EmptyTask, FileGroupTask]
             logger.warning(f"No centroid directories found in: {self.input_path}")
             return []
 
+        if self.done_path is not None:
+            done = {c for c in centroid_dirs if self._is_complete(f"{self.done_path}/cluster_{c}.parquet")}
+            logger.info(f"Skipping {len(done)} of {len(centroid_dirs)} centroids already written to {self.done_path}")
+            centroid_dirs = {c: d for c, d in centroid_dirs.items() if c not in done}
+
+        # Largest clusters first: Pairwise cost grows with the square of a cluster's rows, so a big cluster
+        # scheduled last would keep one GPU busy while the others sit idle.
+        sizes = {c: self.fs.du(d, total=True) for c, d in centroid_dirs.items()}
         tasks = []
         dataset_name = infer_dataset_name_from_path(self.input_path)
 
-        for centroid_id, centroid_dir in centroid_dirs.items():
+        for centroid_id, centroid_dir in sorted(centroid_dirs.items(), key=lambda item: -sizes[item[0]]):
             pairwise_task = FileGroupTask(
                 dataset_name=dataset_name,
                 data=[centroid_dir],

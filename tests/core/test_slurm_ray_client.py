@@ -221,9 +221,18 @@ class TestHeadPortFile:
 class TestWriteReadHeadPort:
     def test_roundtrip(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("RAY_PORT_BROADCAST_DIR", str(tmp_path))
+        monkeypatch.delenv("RAY_ADDRESS", raising=False)  # port-only file (old format)
         client = SlurmRayClient(ray_port=12345)
         client._write_head_port("job1")
         assert client._read_head_port("job1", timeout_s=5) == 12345
+
+    def test_roundtrip_with_head_address(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("RAY_PORT_BROADCAST_DIR", str(tmp_path))
+        monkeypatch.setenv("RAY_ADDRESS", "10.23.62.135:12345")
+        client = SlurmRayClient(ray_port=12345)
+        client._write_head_port("job3")
+        assert client._read_head_address("job3", timeout_s=5) == ("10.23.62.135", 12345)
+        assert client._read_head_port("job3", timeout_s=5) == 12345
 
     def test_read_timeout_raises(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("RAY_PORT_BROADCAST_DIR", str(tmp_path))
@@ -514,9 +523,45 @@ class TestSlurmRayClientStartBranches:
 
         monkeypatch.setattr(SlurmRayClient, "_cleanup_local_ray", lambda _self: None)
         monkeypatch.setattr(_client.socket, "gethostbyname", lambda _: "10.0.0.1")
-        monkeypatch.setattr(SlurmRayClient, "_read_head_port", lambda _self, _jid, **_kw: 6379)
+        monkeypatch.setattr(SlurmRayClient, "_read_head_address", lambda _self, _jid, **_kw: (None, 6379))
         monkeypatch.setattr(SlurmRayClient, "_run_as_worker", lambda _self, _ip: 0)
 
         with pytest.raises(SystemExit) as exc:
             SlurmRayClient(cleanup_on_start=True).start()
         assert exc.value.code == 0
+
+    def test_worker_exit_after_clean_head_shutdown_is_success(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ray start --block exits 1 when GCS goes away; if the head already removed its port file, that is a clean end."""
+        import nemo_curator.core.client as _client
+
+        monkeypatch.setenv("RAY_PORT_BROADCAST_DIR", str(tmp_path))
+        monkeypatch.setattr(_client, "_find_ray_binary", lambda: "ray")
+        monkeypatch.setattr(_client.subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 1))
+        client = SlurmRayClient()
+        (tmp_path / "ray_head_port_77").write_text("10.0.0.1:6379")
+        assert client._run_as_worker("10.0.0.1") == 1  # never read the head's address: propagate
+        assert client._read_head_address("77", timeout_s=5) == ("10.0.0.1", 6379)
+        assert client._run_as_worker("10.0.0.1") == 1  # head still up: a real failure
+        (tmp_path / "ray_head_port_77").unlink()
+        assert client._run_as_worker("10.0.0.1") == 0  # head stopped cleanly
+
+    def test_worker_dials_the_ip_the_head_wrote(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """On multi-homed nodes the head's hostname can resolve to an interface it did not bind to."""
+        monkeypatch.setenv("SLURM_JOB_ID", "55557")
+        monkeypatch.setenv("SLURM_JOB_NODELIST", "node-[001-002]")
+        monkeypatch.setenv("SLURM_NODEID", "1")
+        monkeypatch.delenv("RAY_ADDRESS", raising=False)
+
+        import nemo_curator.core.client as _client
+
+        dialled = []
+        monkeypatch.setattr(SlurmRayClient, "_cleanup_local_ray", lambda _self: None)
+        monkeypatch.setattr(_client.socket, "gethostbyname", lambda _: "10.25.1.130")  # wrong interface
+        monkeypatch.setattr(SlurmRayClient, "_read_head_address", lambda _self, _jid, **_kw: ("10.23.62.135", 6379))
+        monkeypatch.setattr(SlurmRayClient, "_run_as_worker", lambda _self, ip: dialled.append(ip) or 0)
+
+        with pytest.raises(SystemExit):
+            SlurmRayClient(cleanup_on_start=True).start()
+        assert dialled == ["10.23.62.135"]

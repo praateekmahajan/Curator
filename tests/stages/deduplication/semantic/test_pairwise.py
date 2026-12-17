@@ -36,6 +36,7 @@ with suppress(ImportError):
         PairwiseStage,
         max_similarity_to_ranked_prefix,
         pairwise_cosine_similarity_batched,
+        top_k_neighbors,
     )
     from nemo_curator.stages.deduplication.semantic.pairwise_io import ClusterWiseFilePartitioningStage
     from nemo_curator.stages.deduplication.semantic.ranking import RankingStrategy
@@ -97,6 +98,30 @@ class TestPairwiseCosineSimilarityBatched:
 
         np.testing.assert_allclose(max_similarity.tolist(), expected_similarity.tolist(), rtol=1e-5, atol=1e-5)
         np.testing.assert_array_equal(max_indices.tolist(), expected_indices.tolist())
+
+    def test_workspace_cap_narrows_batches_without_changing_results(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Very large clusters get fewer query columns per batch, so the N x B workspace stays bounded."""
+        from nemo_curator.stages.deduplication.semantic import pairwise as pairwise_module
+
+        torch.manual_seed(0)
+        rand_arr = torch.randn(300, 16, device="cuda")
+        expected = pairwise_cosine_similarity_batched(rand_arr, batch_size=1024)
+        widths = []
+        real_empty = torch.empty
+
+        def recording_empty(*shape: int, **kwargs: object) -> torch.Tensor:
+            if len(shape) == 1 and isinstance(shape[0], tuple):
+                widths.append(shape[0][1])
+            return real_empty(*shape, **kwargs)
+
+        monkeypatch.setattr(pairwise_module, "MAX_WORKSPACE_ELEMENTS", 300 * 8)
+        monkeypatch.setattr(pairwise_module, "MIN_BATCH_COLUMNS", 4)
+        monkeypatch.setattr(pairwise_module.torch, "empty", recording_empty)
+        capped = pairwise_cosine_similarity_batched(rand_arr, batch_size=1024)
+
+        assert widths == [8]  # 300 rows x 8 columns = the cap
+        np.testing.assert_array_equal(capped[1].tolist(), expected[1].tolist())
+        np.testing.assert_allclose(capped[0].tolist(), expected[0].tolist(), rtol=1e-6, atol=1e-6)
 
     def test_fp16_and_fp32_agree_on_non_tie_neighbor_ids(self) -> None:
         """FP16 and FP32 select the same unique neighbors for a four-row chain.
@@ -427,6 +452,23 @@ class TestPairwiseCosineSimilarityStage:
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("k", [5, None])
+@pytest.mark.parametrize("batch_size", [1, 7, 64])
+def test_top_k_neighbors_matches_brute_force(batch_size: int, k: int | None) -> None:
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((50, 8)).astype(np.float32)
+    x /= np.linalg.norm(x, axis=1, keepdims=True)
+    floor = 0.2
+    q, c, s = (cp.asnumpy(v) for v in top_k_neighbors(torch.tensor(x).cuda(), torch.tensor(x).cuda(), k, floor, batch_size, 0))
+    sim = x @ x.T
+    np.fill_diagonal(sim, -np.inf)
+    top = np.argsort(-sim, axis=1)[:, : k or len(x)]
+    expected = {(i, int(j)) for i in range(len(x)) for j in top[i] if sim[i, j] > floor}
+    assert set(zip(q.tolist(), c.tolist())) == expected
+    np.testing.assert_allclose(s, sim[q, c], atol=1e-5)
+
+
+@pytest.mark.gpu
 class TestMultiProbe:
     @pytest.mark.parametrize("batch_size", [1, 3, 64])
     def test_ranked_prefix_matches_brute_force(self, batch_size: int) -> None:
@@ -528,6 +570,56 @@ class TestMultiProbe:
             expected[q] = similarity[q, candidates].max() if candidates.any() else 0.0
         best = out.groupby("id")["cosine_sim_score"].max()
         np.testing.assert_allclose(best.loc[ids].to_numpy(), expected, atol=1e-5)
+
+        # Neighbour edges, uncapped and with no floor: every compared pair is an edge,
+        # found without probes exactly when both rows share a home cluster.
+        edges_stage = PairwiseCosineSimilarityStage(
+            id_field="id",
+            embedding_field="embedding",
+            output_path=str(tmp_path / "edges"),
+            ranking_strategy=RankingStrategy.metadata_based(["rank", "id"]),
+            pairwise_batch_size=16,
+            n_probes=n_probes,
+            min_similarity=-2.0,
+        )
+        for task in planner.process(EmptyTask(dataset_name="test", data=None, _metadata=None, _stage_perf=[])):
+            edges_stage.process(task)
+        edges = cudf.read_parquet(str(tmp_path / "edges")).to_pandas()
+        x, y = row_of[edges["id"]], row_of[edges["neighbor_id"]]
+        np.testing.assert_allclose(similarity[x, y], edges["cosine_sim_score"], atol=1e-5)
+        assert (edges["via_probe"] == (home[x] != home[y])).all()
+        found = set(zip(np.minimum(x, y).tolist(), np.maximum(x, y).tolist()))
+        for cluster_file in (tmp_path / "edges").iterdir():  # a pair found from both ends is written once per cluster
+            pairs = np.sort(cudf.read_parquet(cluster_file)[["id", "neighbor_id"]].to_numpy(), axis=1)
+            assert len(np.unique(pairs, axis=0)) == len(pairs)
+        reached = (home[:, None] == home[None]) | (probes[:, :, None] == home[None, None]).any(1)
+        reached |= reached.T
+        expected_pairs = {(p, q) for p, q in zip(*np.nonzero(np.triu(reached, k=1)))}
+        assert found == expected_pairs
+
+        # With k=1, each row's home-cluster edge is its nearest same-home row: probe rows never crowd it out.
+        nearest_stage = PairwiseCosineSimilarityStage(
+            id_field="id",
+            embedding_field="embedding",
+            output_path=str(tmp_path / "nearest"),
+            ranking_strategy=RankingStrategy.metadata_based(["rank", "id"]),
+            pairwise_batch_size=16,
+            n_probes=n_probes,
+            top_k=1,
+            min_similarity=-2.0,
+        )
+        for task in planner.process(EmptyTask(dataset_name="test", data=None, _metadata=None, _stage_perf=[])):
+            nearest_stage.process(task)
+        nearest = cudf.read_parquet(str(tmp_path / "nearest")).to_pandas()
+        nearest = nearest[~nearest["via_probe"]]
+        same_home = np.where((home[:, None] == home[None]) & ~np.eye(num_rows, dtype=bool), similarity, -np.inf)
+        has_peer = np.isfinite(same_home).any(1)
+        x, y = row_of[nearest["id"]], row_of[nearest["neighbor_id"]]
+        best = same_home.argmax(1)
+        expected_pairs = {(min(i, best[i]), max(i, best[i])) for i in np.nonzero(has_peer)[0].tolist()}
+        assert set(zip(np.minimum(x, y).tolist(), np.maximum(x, y).tolist())) == expected_pairs
+        assert len(nearest) == len(expected_pairs)
+        np.testing.assert_allclose(nearest["cosine_sim_score"], similarity[x, y], atol=1e-5)
 
 
 @pytest.mark.gpu

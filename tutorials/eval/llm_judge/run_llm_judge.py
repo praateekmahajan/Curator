@@ -78,6 +78,12 @@ def _parse_args() -> argparse.Namespace:
         help="Optional durable Curator checkpoint directory for this pipeline.",
     )
     parser.add_argument(
+        "--endpoint",
+        default=None,
+        help="OpenAI-compatible URL that already serves the configured models (e.g. http://localhost:8000/v1); "
+        "skips starting the Dynamo/vLLM server.",
+    )
+    parser.add_argument(
         "--ray-temp-dir",
         default="/tmp/ray",  # noqa: S108
         help="Ray runtime directory (default: /tmp/ray).",
@@ -111,6 +117,7 @@ def main() -> None:
         min_langid_score=args.min_langid_score,
         language_text_field=args.language_text_field,
         checkpoint_path=args.checkpoint_path,
+        endpoint=args.endpoint,
     )
     ray_client = RayClient(
         num_cpus=args.num_cpus,
