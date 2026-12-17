@@ -123,13 +123,26 @@ The pipeline supports three input formats selected by a mutually exclusive flag:
 | `--zip-base-dir PATH` | CC-MAIN-style numbered zip archives |
 | `--jsonl-base-dir PATH` | GitHub-style JSONL with base64-encoded PDFs |
 
+For long PDFs, split a counted manifest into rows with `selected_page_indices`.
+Each row selects up to `--max-pages` increasing, zero-based indices.
+These two samples cover a five-page PDF with `--max-pages 3`.
+
+```jsonl
+{"file_name":"report.pdf","selected_page_indices":[0,1,2]}
+{"file_name":"report.pdf","selected_page_indices":[3,4]}
+```
+
+The 3.5 reader appends `#page=<first index>` to each selected sample ID.
+Use `pdf_name`, `page_number`, then `position` to read the elements in source
+order across shards. Leave the field out to read the first `--max-pages` pages.
+
 ## Output schema
 
 Each row in the output parquet is one **document element** in reading order:
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `sample_id` | string | PDF filename without extension |
+| `sample_id` | string | PDF filename without extension, with a suffix for explicit page selections |
 | `position` | int | Element index within document |
 | `modality` | string | `text`, `image`, `table`, or `metadata` |
 | `content_type` | string | `text/markdown`, `text/html`, `image/png`, or `application/json` |
@@ -140,7 +153,7 @@ Each row in the output parquet is one **document element** in reading order:
 | `url` | string | Source URL from manifest |
 
 For 3.5, the metadata row reports `source_page_count` before the cap, `num_pages`
-selected, and zero-based `blank_pages`. Only solid-color pages skip inference,
+selected, `page_numbers`, and zero-based `blank_pages`. Only solid-color pages skip inference,
 so faint text and short headings still reach the model. Unreadable PDFs
 have an error on the metadata row. Failed pages retain their source number.
 

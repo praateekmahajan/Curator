@@ -151,7 +151,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
     _RENDER_TIMEOUT_S: int = 60  # hard limit per PDF render; kills hung C-extension
 
-    def _render_with_timeout(self, pdf_bytes: bytes, file_name: str) -> tuple[int, list]:
+    def _render_with_timeout(self, pdf_bytes: bytes, file_name: str, indices: list[int] | None) -> tuple[int, list]:
         """Render PDF with a process-based timeout.
 
         SIGALRM cannot be used here because Xenna runs stage workers in non-main
@@ -171,7 +171,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                     # Encode before advancing PDFium so the worker never holds a whole PDF of RGB bitmaps.
                     pages = []
                     count = 0
-                    for total, image in iter_pdf_pages(pdf_bytes, dpi, max_pages):
+                    for total, image in iter_pdf_pages(pdf_bytes, dpi, max_pages, indices=indices):
                         count = total
                         if image is None:
                             pages.append(None)
@@ -224,12 +224,20 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
             file_name = entry["file_name"]
             url = entry.get("url", "")
             sample_id = file_name.rsplit(".", 1)[0]
+            indices = entry.get("selected_page_indices") if self.parse_35 else None
+            if indices is not None and (
+                not isinstance(indices, list)
+                or not 0 < len(indices) <= self.max_pages
+                or any(type(i) is not int or i < 0 for i in indices)
+                or indices != sorted(set(indices))
+            ):
+                msg = f"Expected up to {self.max_pages} increasing nonnegative page indices for {file_name}"
+                raise ValueError(msg)
 
-            if jsonl_bytes is not None:
-                pdf_bytes = jsonl_bytes.get(idx)
-            else:
-                pdf_bytes = self._get_pdf_bytes(file_name, entry=entry)
-            count, pages = self._render_with_timeout(pdf_bytes, file_name) if pdf_bytes else (0, [])
+            pdf_bytes = (
+                jsonl_bytes.get(idx) if jsonl_bytes is not None else self._get_pdf_bytes(file_name, entry=entry)
+            )
+            count, pages = self._render_with_timeout(pdf_bytes, file_name, indices) if pdf_bytes else (0, [])
             if not pages:
                 logger.warning(f"Could not read or render {file_name}")
                 if not self.parse_35:
@@ -244,8 +252,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                         details["materialize_error"] = "Page render failed" if pages else "PDF read or render failed"
                 rows.append(
                     {
-                        "sample_id": sample_id,
-                        "position": page_num if pages else -1,
+                        "sample_id": f"{sample_id}#page={indices[0]}" if indices else sample_id,
+                        "position": indices[page_num] if indices else page_num,
                         "modality": "page_image",
                         "content_type": "image/png",
                         "text_content": "",

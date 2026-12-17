@@ -118,7 +118,12 @@ def render_pdf_pages(
 
 
 def iter_pdf_pages(
-    pdf_bytes: bytes, dpi: int, max_pages: int, max_size: tuple[int, int] | None = (1664, 2048)
+    pdf_bytes: bytes,
+    dpi: int,
+    max_pages: int,
+    max_size: tuple[int, int] | None = (1664, 2048),
+    *,
+    indices: list[int] | None = None,
 ) -> Iterator[tuple[int, Image.Image | None]]:
     """Yield the source page count and one image per selected page, including failures.
 
@@ -142,7 +147,7 @@ def iter_pdf_pages(
         doc = pdfium.PdfDocument(pdf_bytes)
         base_scale = dpi / 72.0
         count = len(doc)
-        for page_num in range(min(count, max_pages)):
+        for page_num in indices if indices is not None else range(min(count, max_pages)):
             yield count, _render_page(doc, page_num, base_scale, max_size)
     except Exception as e:  # noqa: BLE001
         # Encrypted and truncated PDFs fail here, in PdfDocument(). Callers treat
@@ -365,6 +370,7 @@ def build_interleaved_rows(  # noqa: PLR0913
     parse_35: bool = False,
     page_errors: list[str | None] | None = None,
     source_page_count: int | None = None,
+    page_numbers: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -381,12 +387,16 @@ def build_interleaved_rows(  # noqa: PLR0913
         parse_35: Parse blocks in original page coordinates.
         page_errors: Render or inference failures by source page.
         source_page_count: Page count before the cap, or zero for an unreadable PDF.
+        page_numbers: Zero-based physical page indices.
     """
     info: dict[str, Any] = {"url": url, "pdf_name": pdf_name, "num_pages": len(page_images)}
-    if source_page_count is not None and page_errors:
+    if source_page_count is not None and page_errors and page_numbers:
         info["source_page_count"] = source_page_count
-        info["num_pages"] = min(len(page_images), source_page_count)
-        info["blank_pages"] = [i for i, image in enumerate(page_images) if image is None and not page_errors[i]]
+        info["page_numbers"] = page_numbers if source_page_count else []
+        info["num_pages"] = len(page_images) if source_page_count else 0
+        info["blank_pages"] = [
+            page_numbers[i] for i, image in enumerate(page_images) if image is None and not page_errors[i]
+        ]
     rows: list[dict[str, Any]] = [
         {
             "sample_id": sample_id,
@@ -408,8 +418,9 @@ def build_interleaved_rows(  # noqa: PLR0913
         return rows
 
     position = 0
-    for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
-        error = page_errors[page_num] if page_errors else None
+    for i, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
+        page_num = page_numbers[i] if page_numbers else i
+        error = page_errors[i] if page_errors else None
         if parse_35:
             canvas = page_img
             elements = [{"class": None, "content": None}] if error else json.loads(raw_output or "[]")

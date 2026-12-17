@@ -435,11 +435,13 @@ class _HTTPPageResult:
     retries: int = 0
     blocks: list[dict] = field(default_factory=list)
 
-    def parse_35(self) -> str | None:
+    def parse_35(self, tokens: int, limit: int) -> str | None:
         """Parse once and return the reason to retry, if any."""
         from nemotron_parse import postprocess_document
 
-        if self.finish_reason not in (None, "stop", "eos"):
+        if tokens >= limit:
+            return "Incomplete Parse 3.5 response (length)"
+        if self.finish_reason not in ("stop", "eos") or tokens < 1:
             return f"Incomplete Parse 3.5 response ({self.finish_reason})"
         try:
             self.blocks = postprocess_document(self.text)["blocks"]
@@ -541,9 +543,10 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             choice = response.choices[0] if response.choices else None
             result.text = str(getattr(getattr(choice, "message", None), "content", "") or "")
             result.prompt_tokens += int(getattr(response.usage, "prompt_tokens", 0) or 0)
-            result.output_tokens += int(getattr(response.usage, "completion_tokens", 0) or 0)
+            tokens = int(getattr(response.usage, "completion_tokens", 0) or 0)
+            result.output_tokens += tokens
             result.finish_reason = getattr(choice, "finish_reason", None)
-            result.error = result.parse_35() if self._parse_35 else None
+            result.error = result.parse_35(tokens, self.max_tokens) if self._parse_35 else None
             if not result.error:
                 break
         return result

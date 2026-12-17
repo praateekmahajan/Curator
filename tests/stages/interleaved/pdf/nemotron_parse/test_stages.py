@@ -236,8 +236,10 @@ class TestPDFPreprocessStage:
             path=str(tmp_path), materialize_on_write=False, on_materialize_error="warn"
         )
 
-        def parse(name: str) -> InterleavedBatch:
-            task = FileGroupTask(dataset_name="test", data=[json.dumps({"file_name": name})])
+        def parse(name: str, indices: list[int] | None = None) -> InterleavedBatch:
+            task = FileGroupTask(
+                dataset_name="test", data=[json.dumps({"file_name": name, "selected_page_indices": indices})]
+            )
             return NemotronParsePostprocessStage().process(client.process(pre.process(task)))
 
         render = utils._render_page
@@ -251,13 +253,17 @@ class TestPDFPreprocessStage:
             patch.object(utils, "_render_page", fail_second),
             patch(
                 "nemo_curator.models.client.openai_client.AsyncOpenAIClient.query_model_response",
-                return_value=SimpleNamespace(choices=[choice], usage=None),
+                return_value=SimpleNamespace(choices=[choice], usage=SimpleNamespace(completion_tokens=15)),
             ) as request,
         ):
             result = parse("test.pdf")
             missing = parse("missing.pdf")
             blank = parse("blank.pdf")
-            assert request.await_count == 2
+            tail = parse("test.pdf", [2, 4])
+            assert request.await_count == 3
+        metadata, page_row = tail.to_pyarrow().to_pylist()
+        assert json.loads(metadata["text_content"])["blank_pages"] == [2]
+        assert page_row["page_number"] == json.loads(page_row["source_ref"])["page"] == 4
         header, picture, failure, last = result.to_pyarrow().to_pylist()
         info = json.loads(header["text_content"])
         assert (info["num_pages"], info["source_page_count"], info["blank_pages"]) == (4, 5, [2])
