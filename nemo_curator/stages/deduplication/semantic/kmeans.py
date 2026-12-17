@@ -13,10 +13,13 @@
 # limitations under the License.
 
 import gc
+import io
 import os
 import random
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -24,6 +27,7 @@ import cudf
 import cupy as cp
 import numpy as np
 import pylibcudf as plc
+from cudf.io.parquet import ParquetDatasetWriter
 from cudf.utils import ioutils
 from loguru import logger
 
@@ -38,6 +42,8 @@ from nemo_curator.tasks import EmptyTask, FileGroupTask
 from nemo_curator.utils.file_utils import check_disallowed_kwargs, get_default_file_extensions
 
 from .utils import (
+    CUDF_COLUMN_SIZE_LIMIT,
+    IS_PROBE_COL,
     ParquetFileInfo,
     break_parquet_partition_into_groups,
     get_array_from_df,
@@ -55,6 +61,182 @@ def validate_embedding_output_dtype(embedding_output_dtype: object) -> None:
     if embedding_output_dtype not in {"float16", "float32"}:
         msg = f"embedding_output_dtype must be 'float16' or 'float32', got {embedding_output_dtype!r}"
         raise ValueError(msg)
+
+
+def validate_n_probes(n_probes: object, probe_distance_ratio: object) -> None:
+    if isinstance(n_probes, bool) or not isinstance(n_probes, int) or n_probes < 1:
+        msg = f"n_probes must be a positive integer, got {n_probes!r}"
+        raise ValueError(msg)
+    if probe_distance_ratio is not None and not (
+        isinstance(probe_distance_ratio, (int, float)) and probe_distance_ratio >= 1
+    ):
+        msg = f"probe_distance_ratio must be None or >= 1, got {probe_distance_ratio!r}"
+        raise ValueError(msg)
+
+
+def nearest_other_centroids(  # noqa: PLR0913
+    embeddings: "cp.ndarray",
+    centroids: "cp.ndarray",
+    labels: "cp.ndarray",
+    k: int,
+    max_distance_ratio: float | None,
+    batch_size: int,
+) -> "cp.ndarray":
+    """Return each row's ``k`` nearest centroids other than its own label, nearest first.
+
+    A centroid farther than ``max_distance_ratio`` times the row's distance to its own centroid is -1.
+    """
+    centroid_sq_norms = (centroids * centroids).sum(axis=1)
+    nearest = cp.empty((len(embeddings), k), dtype=cp.int32)
+    for start in range(0, len(embeddings), batch_size):
+        x = embeddings[start : start + batch_size]
+        rows = cp.arange(len(x))
+        distances = (x * x).sum(axis=1, keepdims=True) + centroid_sq_norms - 2 * x @ centroids.T
+        own = distances[rows, labels[start : start + batch_size]]
+        limit = cp.inf if max_distance_ratio is None else own * max_distance_ratio**2
+        distances[rows, labels[start : start + batch_size]] = cp.inf
+        for j in range(k):
+            best = distances.argmin(axis=1)
+            picked = distances[rows, best]
+            nearest[start : start + len(x), j] = cp.where((picked <= limit) & (picked < cp.inf), best, -1)
+            distances[rows, best] = cp.inf
+    return nearest
+
+
+# Threads issuing file writes for one _CentroidFileWriter: enough to overlap the per-file latency of K files.
+_WRITE_THREADS = 64
+# Host memory all of a writer's per-file buffers may hold, and the per-file buffer bounds.
+_WRITE_BUFFER_BUDGET = 2 << 30
+_MIN_FILE_BUFFER, _MAX_FILE_BUFFER = 64 << 10, 8 << 20
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.pwrite(fd, view, offset)
+        view, offset = view[written:], offset + written
+
+
+class _PooledFile(io.RawIOBase):
+    """Write-only file sink for libcudf that buffers writes and hands them to a thread pool."""
+
+    def __init__(self, path: str, pool: ThreadPoolExecutor, buffer_bytes: int):
+        self.fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        self.pool, self.buffer_bytes = pool, buffer_bytes
+        self.offset, self.buffered, self.pending = 0, bytearray(), []
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: memoryview) -> int:
+        self.buffered += data  # copies: libcudf reuses its buffer once write returns
+        if len(self.buffered) >= self.buffer_bytes:
+            self.submit()
+        return len(data)
+
+    def submit(self) -> None:
+        if self.buffered:
+            self.pending.append(self.pool.submit(_pwrite_all, self.fd, bytes(self.buffered), self.offset))
+            self.offset += len(self.buffered)
+            self.buffered = bytearray()
+
+    def close(self) -> None:
+        if not self.closed:
+            self.submit()
+            try:
+                for future in self.pending:
+                    future.result()
+            finally:
+                os.close(self.fd)
+        super().close()
+
+
+class _CentroidFileWriter:
+    """Write frames into one Parquet file per centroid, ``centroid=<c>/<file_name>``, kept open across frames.
+
+    libcudf encodes all of a frame's partitions in one call, and a thread pool writes the bytes. Writing the files
+    one after another, as ``to_parquet(partition_cols=...)`` does, was 3-5x slower on Lustre/Weka, which sync on close.
+    A new set of files (``<stem>_<n>.parquet``) starts before any file exceeds ``max_rows_per_file``, so that
+    readers can load every file whole.
+    """
+
+    def __init__(
+        self, output_path: str, n_clusters: int, file_name: str, compression: str | None, max_rows_per_file: int
+    ):
+        self.output_path, self.n_clusters, self.file_name = output_path, n_clusters, file_name
+        self.compression = plc.io.types.CompressionType[str(compression).upper()]
+        self.max_rows_per_file = max_rows_per_file
+        self.pool = ThreadPoolExecutor(_WRITE_THREADS)
+        self.file_sets = 0
+        self.files: list[_PooledFile] = []
+        self.writer = None
+
+    def __enter__(self) -> "_CentroidFileWriter":
+        return self
+
+    def write(self, frame: "cudf.DataFrame", centroid: "cp.ndarray") -> None:
+        """Write each row of ``frame`` to the file of its ``centroid``, skipping rows where it is -1."""
+        rows = cp.flatnonzero(centroid >= 0)
+        counts = cp.bincount(centroid[rows], minlength=self.n_clusters).get()
+        # One gather makes each centroid's rows contiguous.
+        order = rows[cp.argsort(centroid[rows])]
+        data = frame.drop(columns="centroid").take(order)
+        table, _ = data.to_pylibcudf()
+        if self.writer is not None and (self.rows + counts).max() > self.max_rows_per_file:
+            self._close()
+        if self.writer is None:
+            self._open(table, list(data.columns))
+        self.rows += counts
+        starts = np.cumsum(counts) - counts
+        self.writer.write(table, list(zip(starts.tolist(), counts.tolist(), strict=True)))
+
+    def _open(self, table: "plc.Table", names: list[str]) -> None:
+        name = self.file_name
+        if self.file_sets:
+            name = f"{name.removesuffix('.parquet')}_{self.file_sets}.parquet"
+        self.file_sets += 1
+        self.paths = [os.path.join(self.output_path, f"centroid={c}", name) for c in range(self.n_clusters)]
+        self.rows = np.zeros(self.n_clusters, dtype=np.int64)
+        list(self.pool.map(lambda path: os.makedirs(os.path.dirname(path), exist_ok=True), self.paths))
+        buffer_bytes = max(_MIN_FILE_BUFFER, min(_MAX_FILE_BUFFER, _WRITE_BUFFER_BUDGET // self.n_clusters))
+        self.files = list(self.pool.map(lambda path: _PooledFile(path, self.pool, buffer_bytes), self.paths))
+        metadata = plc.io.types.TableInputMetadata(table)
+        for index, column_name in enumerate(names):
+            metadata.column_metadata[index].set_name(column_name)
+        # The C++ writer points into the sink and options objects, so keep them alive until close.
+        self.sinks = plc.io.SinkInfo(self.files)
+        self.options = (
+            plc.io.parquet.ChunkedParquetWriterOptions.builder(self.sinks)
+            .metadata(metadata)
+            .compression(self.compression)
+            .build()
+        )
+        self.writer = plc.io.parquet.ChunkedParquetWriter.from_options(self.options)
+
+    def _close(self) -> None:
+        self.writer.close([])
+        self.writer = None
+        self._close_files()
+        for path in np.asarray(self.paths)[self.rows == 0]:  # centroids that got no rows
+            os.remove(path)
+
+    def _close_files(self) -> None:
+        for file in self.files:  # queue every write before any close waits on the pool
+            file.submit()
+        list(self.pool.map(_PooledFile.close, self.files))
+        self.files = []
+
+    def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> None:
+        try:
+            if exc_type is None and self.writer is not None:
+                self._close()
+            elif self.files:  # failed: drop the open set's partial files, which have no footer
+                self.writer = None
+                self._close_files()
+                for path in self.paths:
+                    os.remove(path)
+        finally:
+            self.pool.shutdown()
 
 
 class KMeansReadFitWriteStage(ProcessingStage[FileGroupTask, EmptyTask], DeduplicationIO):
@@ -83,6 +265,8 @@ class KMeansReadFitWriteStage(ProcessingStage[FileGroupTask, EmptyTask], Dedupli
         read_kwargs: dict[dict] | None = None,
         write_kwargs: dict[dict] | None = None,
         embedding_output_dtype: KMeansEmbeddingOutputDtype = "float32",
+        n_probes: int = 1,
+        probe_distance_ratio: float | None = 1.05,
     ):
         """KMeans clustering stage that requires RAFT for distributed processing.
 
@@ -107,6 +291,10 @@ class KMeansReadFitWriteStage(ProcessingStage[FileGroupTask, EmptyTask], Dedupli
             read_kwargs (dict[dict]): Keyword arguments for the read stage.
             write_kwargs (dict[dict]): Keyword arguments for the write stage.
             embedding_output_dtype: Precision used to store embeddings in KMeans output files.
+            n_probes (int): Clusters each row is written to. Rows are also copied, with ``is_probe`` set, into the
+                files of their ``n_probes - 1`` nearest other centroids (no extra files; up to ``n_probes`` x the rows).
+            probe_distance_ratio (float | None): Skip a copy whose centroid is farther than this times the row's
+                distance to its own centroid. None copies to all ``n_probes - 1``.
         """
         self.id_field = id_field
         self.embedding_field = embedding_field
@@ -132,6 +320,9 @@ class KMeansReadFitWriteStage(ProcessingStage[FileGroupTask, EmptyTask], Dedupli
         self.cache_path = cache_path
         validate_embedding_output_dtype(embedding_output_dtype)
         self.embedding_output_dtype = embedding_output_dtype
+        validate_n_probes(n_probes, probe_distance_ratio)
+        self.n_probes = n_probes
+        self.probe_distance_ratio = probe_distance_ratio
         self.read_kwargs = read_kwargs.copy() if read_kwargs is not None else {}
         self.write_kwargs = write_kwargs.copy() if write_kwargs is not None else {}
 
@@ -262,22 +453,27 @@ class KMeansReadFitWriteStage(ProcessingStage[FileGroupTask, EmptyTask], Dedupli
         predict_time = 0.0
         write_time = 0.0
         predicted_rows = 0
-        read_start = time.perf_counter()
-        for output_index, df in enumerate(self._iter_parquet_frames(file_info, columns)):
-            read_time += time.perf_counter() - read_start
-            embeddings = get_array_from_df(df, self.embedding_field).astype(cp.float32, copy=False)
-            self._normalize_embeddings_in_place(embeddings)
-            predict_start = time.perf_counter()
-            labels = cp.asarray(self.kmeans.predict(embeddings, convert_dtype=False)).astype(cp.int32, copy=False)
-            predict_time += time.perf_counter() - predict_start
-            del df[self.embedding_field]
-            write_start = time.perf_counter()
-            self._write_output_frame(f"{task_id}_{output_index}.parquet", df, embeddings, labels, centroids)
-            write_time += time.perf_counter() - write_start
-            predicted_rows += len(df)
-            del df, embeddings, labels
+        with self._open_writer(f"{task_id}.parquet", centroids.shape[1]) as writer:
             read_start = time.perf_counter()
-        read_time += time.perf_counter() - read_start
+            for output_index, df in enumerate(self._iter_parquet_frames(file_info, columns)):
+                read_time += time.perf_counter() - read_start
+                embeddings = get_array_from_df(df, self.embedding_field).astype(cp.float32, copy=False)
+                self._normalize_embeddings_in_place(embeddings)
+                predict_start = time.perf_counter()
+                labels = cp.asarray(self.kmeans.predict(embeddings, convert_dtype=False)).astype(cp.int32, copy=False)
+                predict_time += time.perf_counter() - predict_start
+                del df[self.embedding_field]
+                write_start = time.perf_counter()
+                self._write_output_frame(
+                    f"{task_id}_{output_index}.parquet", df, embeddings, labels, centroids, writer=writer
+                )
+                write_time += time.perf_counter() - write_start
+                predicted_rows += len(df)
+                del df, embeddings, labels
+                read_start = time.perf_counter()
+            read_time += time.perf_counter() - read_start
+            close_start = time.perf_counter()
+        write_time += time.perf_counter() - close_start
 
         return predicted_rows, {"read": read_time, "predict": predict_time, "write": write_time}
 
@@ -341,29 +537,72 @@ class KMeansReadFitWriteStage(ProcessingStage[FileGroupTask, EmptyTask], Dedupli
         while reader.has_next():
             yield cudf.DataFrame.from_pylibcudf(reader.read_chunk())
 
-    def _write_output_frame(
+    def _open_writer(
+        self, output_filename: str, dimensions: int
+    ) -> AbstractContextManager["_CentroidFileWriter | None"]:
+        """Return a writer kept open across frames for local output, or None to write each frame separately."""
+        if "://" in self.output_path or self.write_kwargs.keys() - {"compression"}:
+            return nullcontext()
+        return _CentroidFileWriter(
+            self.output_path,
+            self.n_clusters,
+            output_filename,
+            self.write_kwargs.get("compression", "snappy"),
+            max_rows_per_file=CUDF_COLUMN_SIZE_LIMIT // dimensions - 1,
+        )
+
+    def _write_output_frame(  # noqa: PLR0913
         self,
         output_filename: str,
         metadata: "cudf.DataFrame",
         embeddings: "cp.ndarray",
         labels: "cp.ndarray",
         centroids: "cp.ndarray",
+        writer: _CentroidFileWriter | None = None,
     ) -> None:
+        """Write rows to their own centroid and, with probes, copies to their nearest other centroids."""
         if not len(metadata):
             return
         frame = metadata.copy(deep=False)
         frame["centroid"] = labels
         frame = self._assign_distances(frame, embeddings, centroids)
         self._set_output_embeddings(frame, embeddings)
-        self.write_parquet(
-            frame,
+        if self.n_probes == 1 and writer is None:
+            self.write_parquet(
+                frame,
+                self.output_path,
+                partition_file_name=output_filename,
+                partition_cols=["centroid"],
+                index=False,
+                storage_options=self.output_storage_options,
+                **self.write_kwargs,
+            )
+            return
+        # Copies keep their own-cluster distances, so every cluster ranks them alike. Each copy is written
+        # separately, which keeps every write within cuDF's column-size limit.
+        nearest, copies = cp.empty((len(frame), 0), dtype=cp.int32), None
+        if self.n_probes > 1:
+            nearest = nearest_other_centroids(
+                embeddings, centroids, labels, self.n_probes - 1, self.probe_distance_ratio, self.max_samples_per_batch
+            )
+            frame[IS_PROBE_COL] = False
+            copies = frame.assign(**{IS_PROBE_COL: True})  # shallow: shares every other column with frame
+        if writer is not None:
+            writer.write(frame, labels)
+            for probe in nearest.T:
+                writer.write(copies, probe)
+            return
+        with ParquetDatasetWriter(
             self.output_path,
-            partition_file_name=output_filename,
             partition_cols=["centroid"],
             index=False,
+            file_name_prefix=output_filename,  # without max_file_size this is the file name
             storage_options=self.output_storage_options,
             **self.write_kwargs,
-        )
+        ) as dataset_writer:
+            dataset_writer.write_table(frame)
+            for probe in nearest.T:
+                dataset_writer.write_table(copies[probe >= 0].assign(centroid=probe[probe >= 0]))
 
     def _set_output_embeddings(self, frame: "cudf.DataFrame", embeddings: "cp.ndarray") -> None:
         """Materialize embeddings, carrying FP16 as uint16 until cuDF supports it."""
@@ -410,24 +649,16 @@ class KMeansReadFitWriteStage(ProcessingStage[FileGroupTask, EmptyTask], Dedupli
         logger.debug(f"Read time: {(t1 - t0):.2f} seconds")
 
         self.kmeans.fit(embeddings, sample_weight=None)
-        self._save_centroids(cp.asarray(self.kmeans.cluster_centers_))
-        df["centroid"] = self.kmeans.predict(embeddings).astype(cp.int32)
+        centroids = cp.asarray(self.kmeans.cluster_centers_)
+        self._save_centroids(centroids)
+        labels = self.kmeans.predict(embeddings).astype(cp.int32)
 
         t2 = time.perf_counter()
         self._log_metric("kmeans_fit_predict_time", t2 - t1)
         logger.info(f"KMeans fit+predict time: {(t2 - t1):.2f} seconds")
 
-        df = self._assign_distances(df, embeddings, self.kmeans.cluster_centers_)
-        self._set_output_embeddings(df, embeddings)
-        self.write_parquet(
-            df,
-            self.output_path,
-            partition_file_name=f"{tasks[0].task_id}_0.parquet",
-            partition_cols=["centroid"],
-            index=False,
-            storage_options=self.output_storage_options,
-            **self.write_kwargs,
-        )
+        with self._open_writer(f"{tasks[0].task_id}_0.parquet", centroids.shape[1]) as writer:
+            self._write_output_frame(f"{tasks[0].task_id}_0.parquet", df, embeddings, labels, centroids, writer=writer)
 
         t3 = time.perf_counter()
         self._log_metric("kmeans_write_time", t3 - t2)
@@ -523,18 +754,9 @@ class KMeansReadFitWriteStage(ProcessingStage[FileGroupTask, EmptyTask], Dedupli
         total_rows = len(df)
 
         labels = self.kmeans.predict(embeddings).astype(cp.int32)
-        df["centroid"] = labels
-        df = self._assign_distances(df, embeddings, self.kmeans.cluster_centers_)
-        self._set_output_embeddings(df, embeddings)
-        self.write_parquet(
-            df,
-            self.output_path,
-            partition_file_name=f"{tasks[0].task_id}_0.parquet",
-            partition_cols=["centroid"],
-            index=False,
-            storage_options=self.output_storage_options,
-            **self.write_kwargs,
-        )
+        centroids = cp.asarray(self.kmeans.cluster_centers_)
+        with self._open_writer(f"{tasks[0].task_id}_0.parquet", centroids.shape[1]) as writer:
+            self._write_output_frame(f"{tasks[0].task_id}_0.parquet", df, embeddings, labels, centroids, writer=writer)
 
         t_end = time.perf_counter()
         self._log_metric("kmeans_predict_write_time", (t_end - t_start) - pass2_read_time)
@@ -630,6 +852,8 @@ class KMeansStage(CompositeStage[EmptyTask, EmptyTask]):
     fit_data_fraction: float | None = None
     cache_path: str | None = None
     embedding_output_dtype: KMeansEmbeddingOutputDtype = "float32"
+    n_probes: int = 1
+    probe_distance_ratio: float | None = 1.05
     """KMeans clustering stage that requires RAFT for distributed processing.
 
     Args:
@@ -655,6 +879,8 @@ class KMeansStage(CompositeStage[EmptyTask, EmptyTask]):
             one pass.
         cache_path (str | None): The path to save the centroids to. If None, the centroids will not be saved.
         embedding_output_dtype: Precision used to store embeddings in KMeans output files.
+        n_probes (int): Clusters each row is compared in; see ``KMeansReadFitWriteStage``.
+        probe_distance_ratio (float | None): See ``KMeansReadFitWriteStage``.
     """
 
     def __post_init__(self):
@@ -674,6 +900,7 @@ class KMeansStage(CompositeStage[EmptyTask, EmptyTask]):
                 "available for Parquet input"
             )
         validate_embedding_output_dtype(self.embedding_output_dtype)
+        validate_n_probes(self.n_probes, self.probe_distance_ratio)
 
     def decompose(self) -> list[ProcessingStage]:
         # Set default file extensions based on input_filetype if not provided
@@ -707,5 +934,7 @@ class KMeansStage(CompositeStage[EmptyTask, EmptyTask]):
                 write_kwargs=self.write_kwargs,
                 cache_path=self.cache_path,
                 embedding_output_dtype=self.embedding_output_dtype,
+                n_probes=self.n_probes,
+                probe_distance_ratio=self.probe_distance_ratio,
             ),
         ]

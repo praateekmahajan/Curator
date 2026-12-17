@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -30,15 +30,17 @@ import torch
 
 # Suppress GPU-related import errors when running pytest -m "not gpu"
 with suppress(ImportError):
+    from nemo_curator.stages.deduplication.semantic.kmeans import KMeansReadFitWriteStage
     from nemo_curator.stages.deduplication.semantic.pairwise import (
         PairwiseCosineSimilarityStage,
         PairwiseStage,
+        max_similarity_to_ranked_prefix,
         pairwise_cosine_similarity_batched,
     )
     from nemo_curator.stages.deduplication.semantic.pairwise_io import ClusterWiseFilePartitioningStage
     from nemo_curator.stages.deduplication.semantic.ranking import RankingStrategy
     from nemo_curator.stages.text.embedders.utils import create_list_series_from_1d_or_2d_ar
-    from nemo_curator.tasks import FileGroupTask
+    from nemo_curator.tasks import EmptyTask, FileGroupTask
 
 
 @pytest.mark.gpu
@@ -422,6 +424,110 @@ class TestPairwiseCosineSimilarityStage:
         # Process task - should fail due to missing distance columns
         with pytest.raises(KeyError, match="cosine_dist_to_cent"):
             stage.process(task)
+
+
+@pytest.mark.gpu
+class TestMultiProbe:
+    @pytest.mark.parametrize("batch_size", [1, 3, 64])
+    def test_ranked_prefix_matches_brute_force(self, batch_size: int) -> None:
+        rng = np.random.default_rng(0)
+        candidates = rng.standard_normal((40, 8)).astype(np.float32)
+        queries = rng.standard_normal((25, 8)).astype(np.float32)
+        lengths = np.sort(rng.integers(0, 41, len(queries)))
+        lengths[0] = 0
+        similarity, indices = max_similarity_to_ranked_prefix(
+            torch.tensor(candidates).cuda(), torch.tensor(queries).cuda(), torch.tensor(lengths).cuda(), batch_size
+        )
+        full = queries @ candidates.T
+        expected = [full[q, :n].max() if n else 0.0 for q, n in enumerate(lengths)]
+        expected_indices = [full[q, :n].argmax() if n else 0 for q, n in enumerate(lengths)]
+        np.testing.assert_allclose(cp.asnumpy(similarity), expected, rtol=1e-5, atol=1e-6)
+        assert cp.asnumpy(indices).tolist() == expected_indices
+
+    @pytest.mark.parametrize(
+        ("n_probes", "ratio", "kept_open"),
+        [(1, None, True), (2, None, True), (3, None, True), (3, 1.02, True), (1, None, False), (2, None, False)],
+    )
+    def test_probes_match_reference(
+        self, tmp_path: Path, n_probes: int, ratio: float | None, *, kept_open: bool
+    ) -> None:
+        """Write two KMeans frames, plan with the partitioning stage, run every cluster, and check against numpy.
+
+        ``kept_open`` writes both frames through one local writer; otherwise each frame is written on its own
+        (the path used for remote output).
+        """
+        rng = np.random.default_rng(0)
+        num_rows, num_clusters = 300, 6
+        embeddings = rng.standard_normal((num_rows, 16)).astype(np.float32)
+        embeddings /= np.linalg.norm(embeddings, axis=1, keepdims=True)
+        centroids = rng.standard_normal((num_clusters, 16)).astype(np.float32)
+        distances = ((embeddings[:, None] - centroids[None]) ** 2).sum(-1)
+        home = distances.argmin(1).astype(np.int32)
+        own = distances[np.arange(num_rows), home].copy()
+        distances[np.arange(num_rows), home] = np.inf
+        probes = np.argsort(distances, axis=1)[:, : n_probes - 1]
+        if ratio is not None:  # copies to centroids beyond the ratio are skipped
+            probes = np.where(np.take_along_axis(distances, probes, 1) <= ratio**2 * own[:, None], probes, -1)
+        ids = rng.permutation(num_rows)
+        rank = rng.random(num_rows)
+
+        kmeans_path = tmp_path / "kmeans"
+        writer = KMeansReadFitWriteStage(
+            id_field="id",
+            embedding_field="embedding",
+            output_path=str(kmeans_path),
+            filetype="parquet",
+            n_clusters=num_clusters,
+            max_samples_per_batch=64,
+            n_probes=n_probes,
+            probe_distance_ratio=ratio,
+        )
+        with writer._open_writer("task.parquet", centroids.shape[1]) if kept_open else nullcontext() as open_writer:
+            for index, rows in enumerate((slice(0, 150), slice(150, None))):
+                writer._write_output_frame(
+                    f"task_{index}.parquet",
+                    cudf.DataFrame({"id": ids[rows], "rank": rank[rows]}),
+                    cp.asarray(embeddings[rows]),
+                    cp.asarray(home[rows]),
+                    cp.asarray(centroids),
+                    writer=open_writer,
+                )
+        # Probe copies share the per-centroid files instead of adding files.
+        assert all(path.name.startswith("centroid=") for path in kmeans_path.iterdir())
+        names = {"task.parquet"} if kept_open else {"task_0.parquet", "task_1.parquet"}
+        assert {path.name for path in kmeans_path.glob("centroid=*/*")} == names
+
+        planner = ClusterWiseFilePartitioningStage(input_path=str(kmeans_path))
+        planner.setup()
+        stage = PairwiseCosineSimilarityStage(
+            id_field="id",
+            embedding_field="embedding",
+            output_path=str(tmp_path / "out"),
+            ranking_strategy=RankingStrategy.metadata_based(["rank", "id"]),
+            pairwise_batch_size=16,
+            n_probes=n_probes,
+        )
+        for task in planner.process(EmptyTask(dataset_name="test", data=None, _metadata=None, _stage_perf=[])):
+            stage.process(task)
+        out = cudf.read_parquet(str(tmp_path / "out")).to_pandas()
+
+        # Every reported match really has the reported score (rows with nothing ahead map to themselves at 0).
+        row_of = np.argsort(ids)
+        similarity = embeddings @ embeddings.T
+        matched = out[out["id"] != out["max_id"]]
+        np.testing.assert_allclose(
+            similarity[row_of[matched["id"]], row_of[matched["max_id"]]], matched["cosine_sim_score"], atol=1e-5
+        )
+        # A row's best score is over earlier rows that share its cluster, live in a cluster it probes, or probe
+        # its cluster (zero if none).
+        position = np.lexsort((ids, rank)).argsort()
+        expected = np.zeros(num_rows)
+        for q in range(num_rows):
+            reached = (home == home[q]) | np.isin(home, probes[q]) | (probes == home[q]).any(1)
+            candidates = (position < position[q]) & reached
+            expected[q] = similarity[q, candidates].max() if candidates.any() else 0.0
+        best = out.groupby("id")["cosine_sim_score"].max()
+        np.testing.assert_allclose(best.loc[ids].to_numpy(), expected, atol=1e-5)
 
 
 @pytest.mark.gpu

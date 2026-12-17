@@ -24,7 +24,10 @@ import pytest
 
 # Suppress GPU-related import errors when running pytest -m "not gpu"
 with suppress(ImportError):
-    from nemo_curator.stages.deduplication.semantic.identify_duplicates import IdentifyDuplicatesStage
+    from nemo_curator.stages.deduplication.semantic.identify_duplicates import (
+        IdentifyDuplicatesStage,
+        count_unique_ids,
+    )
     from nemo_curator.tasks import FileGroupTask
     from nemo_curator.utils.performance_utils import StagePerfStats
 
@@ -239,3 +242,17 @@ class TestIdentifyDuplicatesStage:
         # With 50 rows and _num_row_groups_hint=5: row_group_size = max(1, 50//5) = 10
         # This creates 50//10 = 5 row groups
         self.verify_output_file(output_file, 50, expected_row_groups=5)
+
+
+@pytest.mark.parametrize("max_ids_per_pass", [3, 1000])
+def test_count_unique_ids_across_files(tmp_path: Path, max_ids_per_pass: int) -> None:
+    """A row copied into several clusters can appear in several output files; count it once."""
+    for index, ids in enumerate([[1, 4, 9], [4, 5, 20], [], [9, 20, 21, 30]]):
+        pd.DataFrame({"id": pd.Series(ids, dtype="int64")}).to_parquet(tmp_path / f"{index}.parquet", row_group_size=2)
+    assert count_unique_ids(str(tmp_path), max_ids_per_pass=max_ids_per_pass) == 7
+
+
+def test_count_unique_ids_string_ids(tmp_path: Path) -> None:
+    for index, ids in enumerate([["a", "b"], ["b", "c", "d"]]):
+        pd.DataFrame({"id": ids}).to_parquet(tmp_path / f"{index}.parquet")
+    assert count_unique_ids(str(tmp_path), max_ids_per_pass=2) == 4

@@ -28,6 +28,7 @@ with suppress(ImportError):
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 from sklearn.datasets import make_blobs
 from sklearn.metrics import adjusted_rand_score
@@ -36,7 +37,12 @@ from sklearn.metrics import adjusted_rand_score
 with suppress(ImportError):
     from nemo_curator.backends.ray_actor_pool import RayActorPoolExecutor
     from nemo_curator.pipeline import Pipeline
-    from nemo_curator.stages.deduplication.semantic.kmeans import KMeansReadFitWriteStage, KMeansStage
+    from nemo_curator.stages.deduplication.semantic.kmeans import (
+        KMeansReadFitWriteStage,
+        KMeansStage,
+        _CentroidFileWriter,
+        nearest_other_centroids,
+    )
     from nemo_curator.stages.deduplication.semantic.utils import ParquetFileInfo, get_array_from_df
     from nemo_curator.tasks import FileGroupTask
 
@@ -314,8 +320,9 @@ class TestKMeansStageIntegration:
         """Output files are written with deterministic, input-derived names and
         partitioned by centroid.
 
-        Each frame uses ``{input_task_id}_{frame_index}.parquet`` where
-        the input task id is the FilePartitioning id (``0_<file_hash>``).
+        Local output uses ``{input_task_id}.parquet`` (one file per actor and centroid); other output
+        uses ``{input_task_id}_{frame_index}.parquet``. The input task id is the FilePartitioning id
+        (``0_<file_hash>``).
         We assert the names match that deterministic pattern (never a random
         ``r<uuid>`` fallback) and that the centroid partitioning is correct.
 
@@ -334,7 +341,7 @@ class TestKMeansStageIntegration:
 
         # Bounded reads may produce multiple frames per actor, but every name must retain input ancestry.
         assert actual_filenames
-        deterministic_name = re.compile(r"^0_[0-9a-f]+_\d+\.parquet$")
+        deterministic_name = re.compile(r"^0_[0-9a-f]+(_\d+)?\.parquet$")
         for name in actual_filenames:
             assert deterministic_name.match(name), (
                 f"Output filename {name!r} is not deterministic/input-derived "
@@ -662,3 +669,37 @@ class TestKMeansReadFitWriteStage:
             assert np.load(npy).shape == (2, 2)
         else:
             assert not list(tmp_path.rglob("*.npy"))
+
+
+@pytest.mark.gpu
+def test_centroid_file_writer_rotates_before_row_limit(tmp_path: Path) -> None:
+    """Kept-open centroid files start a new set before any file exceeds max_rows_per_file; no rows are lost."""
+    centroid = cp.asarray(np.arange(300) % 3, dtype=cp.int32)
+    centroid[::7] = -1  # skipped rows
+    frame = cudf.DataFrame({"id": np.arange(300), "centroid": centroid})
+    with _CentroidFileWriter(str(tmp_path), 4, "task.parquet", None, max_rows_per_file=150) as writer:
+        for _ in range(3):
+            writer.write(frame, centroid)
+    files = sorted(tmp_path.glob("centroid=*/*.parquet"))
+    assert {f.parent.name for f in files} == {"centroid=0", "centroid=1", "centroid=2"}  # empty centroid 3 removed
+    assert {f.name for f in files} == {"task.parquet", "task_1.parquet", "task_2.parquet"}
+    assert all(pq.ParquetFile(f).metadata.num_rows <= 150 for f in files)
+    written = cudf.read_parquet([str(f) for f in files])
+    assert sorted(written["id"].to_arrow().to_pylist()) == sorted(np.tile(np.arange(300)[np.arange(300) % 7 != 0], 3))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("ratio", [None, 1.01])
+def test_nearest_other_centroids_matches_numpy(ratio: float | None) -> None:
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal((50, 8)).astype(np.float32)
+    centroids = rng.standard_normal((6, 8)).astype(np.float32)
+    distances = ((x[:, None] - centroids[None]) ** 2).sum(-1)
+    labels = rng.integers(0, 6, len(x))  # not always the nearest, as after a prediction from older centroids
+    own = distances[np.arange(len(x)), labels].copy()
+    distances[np.arange(len(x)), labels] = np.inf
+    expected = np.argsort(distances, axis=1)[:, :3]
+    if ratio is not None:
+        expected = np.where(np.take_along_axis(distances, expected, 1) <= ratio**2 * own[:, None], expected, -1)
+    nearest = nearest_other_centroids(cp.asarray(x), cp.asarray(centroids), cp.asarray(labels), 3, ratio, 16)
+    np.testing.assert_array_equal(cp.asnumpy(nearest), expected)
