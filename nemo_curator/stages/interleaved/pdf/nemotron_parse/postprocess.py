@@ -72,6 +72,7 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
         proc_size = tuple(task._metadata.get("proc_size", self.proc_size))
         model_path = task._metadata.get("model_path", "")
         reorder = "v1.1" in model_path
+        parse_35 = task._metadata.get("parse_35", False)
 
         all_rows: list[dict[str, Any]] = []
         for sample_id, sample_group in pages.groupby("sample_id", sort=False):
@@ -81,7 +82,6 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
 
             page_images = [Image.open(io.BytesIO(b)) for b in sorted_group["binary_content"]]
             page_outputs = [str(t) if t else "" for t in sorted_group["text_content"].tolist()]
-            parse_35 = task._metadata.get("parse_35", False)
 
             all_rows.extend(
                 build_interleaved_rows(
@@ -107,6 +107,9 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
         for col in INTERLEAVED_SCHEMA.names:
             if col not in final_df.columns:
                 final_df[col] = None
+        if parse_35:
+            # All-null error columns must match shards containing failures when the reader concatenates them.
+            final_df["materialize_error"] = final_df["materialize_error"].astype("string[pyarrow]")
 
         return InterleavedBatch(
             dataset_name=task.dataset_name,

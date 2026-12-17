@@ -209,12 +209,14 @@ class TestPDFPreprocessStage:
         doc.close()
         return pdf_bytes.getvalue()
 
-    def test_parse_35_crops_original_page_and_preserves_errors(self):
+    def test_parse_35_crops_original_page_and_preserves_errors(self, tmp_path: Path):
         pytest.importorskip("nemotron_parse")
         import pyarrow as pa
 
+        from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
+        from nemo_curator.stages.interleaved.io.readers.parquet import InterleavedParquetReaderStage
         from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import image_to_bytes, render_pdf_pages
-        from nemo_curator.tasks import InterleavedBatch
+        from nemo_curator.tasks import FileGroupTask, InterleavedBatch
 
         page = render_pdf_pages(self._make_minimal_pdf(), dpi=72)[0]
         row = {
@@ -235,6 +237,15 @@ class TestPDFPreprocessStage:
         assert failure["page_number"] == 1
         assert failure["materialize_error"] == "truncated"
         assert failure["text_content"] is None
+
+        writer = InterleavedParquetWriterStage(
+            path=str(tmp_path), materialize_on_write=False, on_materialize_error="warn"
+        )
+        task.data = data.slice(0, 1)
+        clean = NemotronParsePostprocessStage().process(task)
+        files = writer.process(clean).data + writer.process(result).data
+        batch = InterleavedParquetReaderStage().process(FileGroupTask(dataset_name="test", data=files))
+        assert batch.to_pyarrow()["materialize_error"].drop_null().to_pylist() == ["truncated"]
 
     def test_pdf_dir_mode(self, tmp_path: Path):
         pdf_dir = tmp_path / "pdfs"
