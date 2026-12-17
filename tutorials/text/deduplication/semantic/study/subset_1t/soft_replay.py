@@ -79,7 +79,7 @@ def closest_kept(a: np.ndarray, b: np.ndarray, sim: np.ndarray, gone: np.ndarray
     src, dst, sim = np.concatenate([a, b]), np.concatenate([b, a]), np.concatenate([sim, sim])
     m = gone[src]
     src, dst, sim = src[m], dst[m], sim[m]
-    order = np.lexsort((-sim, gone[dst], src))  # per removed node: kept neighbours first, then the most similar
+    order = np.lexsort((dst, -sim, gone[dst], src))  # per removed node: kept first, most similar, lowest id on ties
     src, dst, sim = src[order], dst[order], sim[order]
     first = np.ones(len(src), dtype=bool)
     first[1:] = src[1:] != src[:-1]
@@ -228,7 +228,7 @@ def write_lists(  # noqa: PLR0913
     """kept_ids/, removed_ids/ (with each removed doc's closest kept neighbour) and summary.json, then check them."""
     ids, partner, score = (np.concatenate([np.empty(0, dt), *(t[k] for t in triples)])
                            for k, dt in enumerate((np.int64, np.int64, np.float32)))
-    first = np.lexsort((-score, gone[partner], ids))  # a doc removed in several clusters: kept partner, most similar
+    first = np.lexsort((partner, -score, gone[partner], ids))  # removed in several clusters: kept, most similar, lowest id
     ids, partner, score = ids[first], partner[first], score[first]
     one = np.ones(len(ids), dtype=bool)
     one[1:] = ids[1:] != ids[:-1]
