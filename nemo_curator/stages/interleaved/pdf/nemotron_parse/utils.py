@@ -26,10 +26,13 @@ import json
 import os
 import re
 import zipfile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from PIL import Image
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 DEFAULT_MIN_CROP_PX = 10
 DEFAULT_MAX_PAGES = 50
@@ -110,7 +113,14 @@ def render_pdf_pages(
     max_pages: int = DEFAULT_MAX_PAGES,
     max_size: tuple[int, int] | None = (1664, 2048),
 ) -> list[Image.Image]:
-    """Render PDF pages to PIL images using pypdfium2.
+    """Return successfully rendered pages for legacy readers."""
+    return [image for _, image in iter_pdf_pages(pdf_bytes, dpi, max_pages, max_size) if image is not None]
+
+
+def iter_pdf_pages(
+    pdf_bytes: bytes, dpi: int, max_pages: int, max_size: tuple[int, int] | None = (1664, 2048)
+) -> Iterator[tuple[int, Image.Image | None]]:
+    """Yield the source page count and one image per selected page, including failures.
 
     Follows the same pattern as NeMo-Retriever to avoid two pdfium pitfalls:
     1. Explicitly close each page/bitmap after use so the weakref finalizer
@@ -127,24 +137,22 @@ def render_pdf_pages(
     """
     import pypdfium2 as pdfium
 
-    images: list[Image.Image] = []
     doc = None
     try:
         doc = pdfium.PdfDocument(pdf_bytes)
         base_scale = dpi / 72.0
-        for page_num in range(min(len(doc), max_pages)):
-            img = _render_page(doc, page_num, base_scale, max_size)
-            if img is not None:
-                images.append(img)
+        count = len(doc)
+        for page_num in range(min(count, max_pages)):
+            yield count, _render_page(doc, page_num, base_scale, max_size)
     except Exception as e:  # noqa: BLE001
         # Encrypted and truncated PDFs fail here, in PdfDocument(). Callers treat
         # an empty render as "no pages", so without this the file is dropped with
         # no record of why.
         logger.warning(f"Failed to read PDF document: {type(e).__name__}: {e}")
-    with contextlib.suppress(Exception):
+    finally:
         if doc is not None:
-            doc.close()
-    return images
+            with contextlib.suppress(Exception):
+                doc.close()
 
 
 def image_to_bytes(image: Image.Image, fmt: str = "PNG") -> bytes:
@@ -348,7 +356,7 @@ def build_interleaved_rows(  # noqa: PLR0913
     sample_id: str,
     url: str,
     pdf_name: str,
-    page_images: list[Image.Image],
+    page_images: list[Image.Image | None],
     page_outputs: list[str],
     proc_size: tuple[int, int] = (2048, 1664),
     reorder_floaters: bool = True,
@@ -356,6 +364,7 @@ def build_interleaved_rows(  # noqa: PLR0913
     *,
     parse_35: bool = False,
     page_errors: list[str | None] | None = None,
+    source_page_count: int | None = None,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -364,21 +373,27 @@ def build_interleaved_rows(  # noqa: PLR0913
         url: Source URL of the PDF.
         pdf_name: Original PDF filename.
         page_images: Rendered page images.
-        page_outputs: Raw Nemotron-Parse output per page.
+        page_outputs: Raw model output or JSON-encoded Parse 3.5 blocks.
         proc_size: Model processor's expected (height, width).
         reorder_floaters: If True, re-insert Pictures/Captions in reading order
             (needed for v1.1).  If False, preserve raw model output order (v1.2+).
         min_crop_px: Minimum pixel dimension for image crops.
         parse_35: Parse blocks in original page coordinates.
-        page_errors: Generation failures to preserve instead of emitting partial blocks.
+        page_errors: Render or inference failures by source page.
+        source_page_count: Page count before the cap, or zero for an unreadable PDF.
     """
+    info: dict[str, Any] = {"url": url, "pdf_name": pdf_name, "num_pages": len(page_images)}
+    if source_page_count is not None and page_errors:
+        info["source_page_count"] = source_page_count
+        info["num_pages"] = min(len(page_images), source_page_count)
+        info["blank_pages"] = [i for i, image in enumerate(page_images) if image is None and not page_errors[i]]
     rows: list[dict[str, Any]] = [
         {
             "sample_id": sample_id,
             "position": -1,
             "modality": "metadata",
             "content_type": "application/json",
-            "text_content": json.dumps({"url": url, "pdf_name": pdf_name, "num_pages": len(page_images)}),
+            "text_content": json.dumps(info),
             "binary_content": None,
             "source_ref": None,
             "url": url,
@@ -388,14 +403,16 @@ def build_interleaved_rows(  # noqa: PLR0913
         }
     ]
 
+    if source_page_count == 0 and page_errors:
+        rows[0]["materialize_error"] = page_errors[0]
+        return rows
+
     position = 0
     for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
         error = page_errors[page_num] if page_errors else None
         if parse_35:
-            from nemotron_parse import postprocess_document
-
             canvas = page_img
-            elements = [{"class": None, "content": None}] if error else postprocess_document(raw_output)["blocks"]
+            elements = [{"class": None, "content": None}] if error else json.loads(raw_output or "[]")
         else:
             canvas = build_canvas(page_img, proc_size)
             elements = parse_nemotron_output(raw_output)
@@ -414,7 +431,7 @@ def build_interleaved_rows(  # noqa: PLR0913
             text = elem["content"] if parse_35 else elem["text"]
             binary = None
 
-            if cls == "Picture":
+            if cls == "Picture" or (parse_35 and cls == "Chart"):
                 modality, content_type = "image", "image/png"
                 cropped = crop_to_bbox(canvas, bbox, (canvas.height, canvas.width), min_crop_px)
                 if cropped is None:

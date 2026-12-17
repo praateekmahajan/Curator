@@ -39,6 +39,8 @@ from nemo_curator.tasks import EmptyTask
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from nemo_curator.tasks import InterleavedBatch
+
 
 def _empty_task() -> EmptyTask:
     return EmptyTask(dataset_name="test", data=None)
@@ -209,43 +211,68 @@ class TestPDFPreprocessStage:
         doc.close()
         return pdf_bytes.getvalue()
 
-    def test_parse_35_crops_original_page_and_preserves_errors(self, tmp_path: Path):
+    def test_parse_35_page_accounting(self, tmp_path: Path):
         pytest.importorskip("nemotron_parse")
-        import pyarrow as pa
-
         from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
         from nemo_curator.stages.interleaved.io.readers.parquet import InterleavedParquetReaderStage
-        from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import image_to_bytes, render_pdf_pages
-        from nemo_curator.tasks import FileGroupTask, InterleavedBatch
-
-        page = render_pdf_pages(self._make_minimal_pdf(), dpi=72)[0]
-        row = {
-            "sample_id": "s",
-            "url": "",
-            "pdf_name": "test.pdf",
-            "binary_content": image_to_bytes(page),
-            "text_content": "<x_0><y_0>Label<x_0.5><y_1><class_Picture>",
-        }
-        data = pa.Table.from_pylist(
-            [dict(row, position=0, materialize_error=None), dict(row, position=1, materialize_error="truncated")]
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import utils
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
+            PARSE_35_MODEL,
+            NemotronParseHTTPClientStage,
         )
-        task = InterleavedBatch(dataset_name="test", data=data, _metadata={"parse_35": True})
-        result = NemotronParsePostprocessStage().process(task)
-        _, picture, failure = result.to_pyarrow().to_pylist()
-        assert Image.open(io.BytesIO(picture["binary_content"])).size == (50, 100)
-        assert picture["text_content"] == "Label"
-        assert failure["page_number"] == 1
-        assert failure["materialize_error"] == "truncated"
-        assert failure["text_content"] is None
+        from nemo_curator.tasks import FileGroupTask
 
+        page = Image.new("RGB", (100, 100), "white")
+        page.paste((250, 250, 250), (10, 10, 50, 50))
+        page.save(
+            tmp_path / "test.pdf",
+            save_all=True,
+            append_images=[page, Image.new("RGB", page.size, "white"), page, page],
+        )
+        (tmp_path / "blank.pdf").write_bytes(self._make_minimal_pdf())
+        pre = PDFPreprocessStage(pdf_dir=str(tmp_path), parse_35=True, dpi=72, max_pages=4)
+        client = NemotronParseHTTPClientStage(model_name=PARSE_35_MODEL, endpoint="http://localhost/v1")
         writer = InterleavedParquetWriterStage(
             path=str(tmp_path), materialize_on_write=False, on_materialize_error="warn"
         )
-        task.data = data.slice(0, 1)
-        clean = NemotronParsePostprocessStage().process(task)
-        files = writer.process(clean).data + writer.process(result).data
+
+        def parse(name: str) -> InterleavedBatch:
+            task = FileGroupTask(dataset_name="test", data=[json.dumps({"file_name": name})])
+            return NemotronParsePostprocessStage().process(client.process(pre.process(task)))
+
+        render = utils._render_page
+
+        def fail_second(doc: object, index: int, scale: float, size: tuple[int, int]) -> Image.Image | None:
+            return None if index == 1 else render(doc, index, scale, size)
+
+        output = "<x_0><y_0>Label<x_0.5><y_1><class_Picture>"
+        choice = SimpleNamespace(message=SimpleNamespace(content=output), finish_reason="stop")
+        with (
+            patch.object(utils, "_render_page", fail_second),
+            patch(
+                "nemo_curator.models.client.openai_client.AsyncOpenAIClient.query_model_response",
+                return_value=SimpleNamespace(choices=[choice], usage=None),
+            ) as request,
+        ):
+            result = parse("test.pdf")
+            missing = parse("missing.pdf")
+            blank = parse("blank.pdf")
+            assert request.await_count == 2
+        header, picture, failure, last = result.to_pyarrow().to_pylist()
+        info = json.loads(header["text_content"])
+        assert (info["num_pages"], info["source_page_count"], info["blank_pages"]) == (4, 5, [2])
+        assert Image.open(io.BytesIO(picture["binary_content"])).size == (50, 100)
+        assert picture["text_content"] == "Label"
+        assert failure["page_number"] == 1
+        assert failure["materialize_error"] == "Page render failed"
+        assert last["page_number"] == json.loads(last["source_ref"])["page"] == 3
+        assert missing.to_pyarrow().to_pylist()[0]["materialize_error"] == "PDF read or render failed"
+
+        assert json.loads(blank.to_pyarrow()["text_content"][0].as_py())["blank_pages"] == [0]
+        files = writer.process(blank).data + writer.process(result).data + writer.process(missing).data
         batch = InterleavedParquetReaderStage().process(FileGroupTask(dataset_name="test", data=files))
-        assert batch.to_pyarrow()["materialize_error"].drop_null().to_pylist() == ["truncated"]
+        assert len(batch.to_pyarrow()) == 6
+        assert batch.to_pyarrow()["materialize_error"].null_count == 4
 
     def test_pdf_dir_mode(self, tmp_path: Path):
         pdf_dir = tmp_path / "pdfs"
@@ -718,6 +745,38 @@ class TestNemotronParseHTTPClientStage:
 
         assert max_active_requests == 2
         assert [result.text for result in results] == ["page-0", "page-1", "page-2"]
+
+    def test_parse_35_retries_only_unusable_pages(self):
+        pytest.importorskip("nemotron_parse")
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
+            PARSE_35_MODEL,
+            NemotronParseHTTPClientStage,
+        )
+
+        def response(text: str, reason: str = "stop") -> SimpleNamespace:
+            choice = SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=reason)
+            return SimpleNamespace(choices=[choice], usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2))
+
+        valid = "<x_0><y_0>ok<x_1><y_1><class_Text>"
+        loop = valid.replace("ok", "repetition " * 100)
+        request = AsyncMock(
+            side_effect=[
+                response(valid),
+                response(valid, "length"),
+                response(loop),
+                response(valid),
+                *[response("invalid")] * 3,
+            ]
+        )
+        client = SimpleNamespace(query_model_response=request)
+        stage = NemotronParseHTTPClientStage(model_name=PARSE_35_MODEL, endpoint="http://localhost/v1")
+        clean, recovered, failed = [asyncio.run(stage._query_page(client, b"png", "image/png")) for _ in range(3)]
+        assert clean.blocks == recovered.blocks
+        assert recovered.error is None
+        assert (clean.retries, recovered.retries, recovered.output_tokens) == (0, 2, 6)
+        assert failed.error == "No parseable blocks"
+        temperatures = [call.kwargs["generation_config"].temperature for call in request.await_args_list]
+        assert temperatures == [0, 0, 0.2, 0.5, 0, 0.2, 0.5]
 
     def test_terminal_request_failure_raises(self) -> None:
         from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (

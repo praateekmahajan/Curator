@@ -32,6 +32,7 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     extract_pdf_from_zip,
     extract_pdfs_from_jsonl_batch,
     image_to_bytes,
+    iter_pdf_pages,
     render_pdf_pages,
 )
 from nemo_curator.stages.resources import Resources
@@ -72,6 +73,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         Resolution for PDF page rendering.
     max_pages
         Maximum number of pages to render per PDF.
+    parse_35
+        Preserve failed pages and skip uniform pages before inference.
     """
 
     zip_base_dir: str | None = None
@@ -79,6 +82,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
     jsonl_base_dir: str | None = None
     dpi: int = 300
     max_pages: int = 50
+    parse_35: bool = field(default=False, kw_only=True)
     name: str = "pdf_preprocess"
     resources: Resources = field(default_factory=lambda: Resources(cpus=2.0))
 
@@ -147,7 +151,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
     _RENDER_TIMEOUT_S: int = 60  # hard limit per PDF render; kills hung C-extension
 
-    def _render_with_timeout(self, pdf_bytes: bytes, file_name: str) -> list:
+    def _render_with_timeout(self, pdf_bytes: bytes, file_name: str) -> tuple[int, list]:
         """Render PDF with a process-based timeout.
 
         SIGALRM cannot be used here because Xenna runs stage workers in non-main
@@ -163,10 +167,26 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
         def _worker() -> None:
             try:
-                pages = render_pdf_pages(pdf_bytes, dpi=dpi, max_pages=max_pages)
-                result_q.put(pages)
-            except Exception:  # noqa: BLE001
-                result_q.put([])
+                if self.parse_35:
+                    # Encode before advancing PDFium so the worker never holds a whole PDF of RGB bitmaps.
+                    pages = []
+                    count = 0
+                    for total, image in iter_pdf_pages(pdf_bytes, dpi, max_pages):
+                        count = total
+                        if image is None:
+                            pages.append(None)
+                        elif all(low == high for low, high in image.getextrema()):
+                            # Even very faint text can be legible to Parse. Only skip a single solid color.
+                            pages.append(b"")
+                        else:
+                            pages.append(image_to_bytes(image))
+                else:
+                    pages = render_pdf_pages(pdf_bytes, dpi=dpi, max_pages=max_pages)
+                    count = len(pages)
+                result_q.put((count, pages))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Failed to render {file_name}: {exc}")
+                result_q.put((0, []))
 
         proc = ctx.Process(target=_worker)
         proc.start()
@@ -177,18 +197,18 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         # reads. Since the parent is blocked in join(), neither side makes
         # progress and the 60 s timeout fires on a perfectly valid render.
         try:
-            pages = result_q.get(timeout=self._RENDER_TIMEOUT_S)
+            count, pages = result_q.get(timeout=self._RENDER_TIMEOUT_S)
         except Exception:  # noqa: BLE001
-            pages = []
+            count, pages = 0, []
         proc.join(timeout=2)
         if proc.is_alive():
             proc.kill()
             proc.join()
             if not pages:
                 logger.warning(f"Render timed out ({self._RENDER_TIMEOUT_S}s) for {file_name}, skipping")
-                return []
+                return 0, []
             logger.debug(f"Forcibly cleaned up render process for {file_name} (result was obtained)")
-        return pages
+        return count, pages
 
     def process(self, task: FileGroupTask) -> InterleavedBatch | None:
         rows: list[dict[str, Any]] = []
@@ -209,25 +229,28 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                 pdf_bytes = jsonl_bytes.get(idx)
             else:
                 pdf_bytes = self._get_pdf_bytes(file_name, entry=entry)
-            if pdf_bytes is None:
-                logger.warning(f"Could not read PDF: {file_name}")
-                continue
+            count, pages = self._render_with_timeout(pdf_bytes, file_name) if pdf_bytes else (0, [])
+            if not pages:
+                logger.warning(f"Could not read or render {file_name}")
+                if not self.parse_35:
+                    continue
 
-            page_images = self._render_with_timeout(pdf_bytes, file_name)
-            if not page_images:
-                logger.warning(f"No pages rendered from {file_name}; skipping")
-                continue
-
-            logger.debug(f"Rendered {file_name}: {len(page_images)} pages")
-            for page_num, page_img in enumerate(page_images):
+            for page_num, page_img in enumerate(pages or [None]):
+                details = {}
+                if self.parse_35:
+                    details["source_page_count"] = count
+                    details["materialize_error"] = None
+                    if page_img is None:
+                        details["materialize_error"] = "Page render failed" if pages else "PDF read or render failed"
                 rows.append(
                     {
                         "sample_id": sample_id,
-                        "position": page_num,
+                        "position": page_num if pages else -1,
                         "modality": "page_image",
                         "content_type": "image/png",
                         "text_content": "",
-                        "binary_content": image_to_bytes(page_img),
+                        "binary_content": (page_img or b"") if self.parse_35 else image_to_bytes(page_img),
+                        **details,
                         "source_ref": None,
                         "url": url,
                         "pdf_name": file_name,

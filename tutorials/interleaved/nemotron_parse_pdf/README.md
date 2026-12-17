@@ -1,7 +1,7 @@
 # PDF Extraction Pipeline using Nemotron-Parse
 
 Convert PDFs into interleaved Parquet with **Nemotron 3.5 Parse**. The Dynamo
-tutorial runs a single pass per page. The in-process tutorial uses v1.2.
+tutorial uses single-pass extraction. The in-process tutorial uses v1.2.
 
 We recommend using NeMo Curator's Dynamo-backed
 `InferenceServer` with the HTTP client stage instead of loading vLLM inside the
@@ -134,10 +134,20 @@ Each row in the output parquet is one **document element** in reading order:
 | `modality` | string | `text`, `image`, `table`, or `metadata` |
 | `content_type` | string | `text/markdown`, `text/html`, `image/png`, or `application/json` |
 | `text_content` | string | Markdown text or table content (HTML for 3.5) |
-| `materialize_error` | string | Reason for an empty or incomplete 3.5 generation, including token limits |
+| `materialize_error` | string | PDF read, page render, or generation failure (3.5) |
 | `binary_content` | bytes | PNG bytes for image elements |
 | `page_number` | int | Source page (0-indexed) |
 | `url` | string | Source URL from manifest |
+
+For 3.5, the metadata row reports `source_page_count` before the cap, `num_pages`
+selected, and zero-based `blank_pages`. Only solid-color pages skip inference,
+so faint text and short headings still reach the model. Unreadable PDFs
+have an error on the metadata row. Failed pages retain their source number.
+
+The first request is greedy. Only truncated, unparseable, or repetitive pages
+are retried at temperatures 0.2 and 0.5. The tutorial uses
+`on_materialize_error="warn"` to keep failures in Parquet. Check
+`materialize_error` before consuming the output.
 
 **Read the output:**
 
