@@ -1,0 +1,11 @@
+{
+ "_note": "Refinement of soft_configs_15.json near 15% of tokens (A1 removes 14.97%): A3 between d = -0.002 (15.16%) and -0.001 (14.32%) in 0.00025 steps (edge cosines are fp16, ~0.0005 apart, so some steps change nothing); A4 final d = +0.001 (15.08%).",
+ "configs": [
+  {"name": "nocap_d-0.00200", "rules": [[0.978, 20], [0.968, 14], [0.958, 3]], "drop_score": 20, "max_weak_edges": null},
+  {"name": "nocap_d-0.00175", "rules": [[0.97825, 20], [0.96825, 14], [0.95825, 3]], "drop_score": 20, "max_weak_edges": null},
+  {"name": "nocap_d-0.00150", "rules": [[0.9785, 20], [0.9685, 14], [0.9585, 3]], "drop_score": 20, "max_weak_edges": null},
+  {"name": "nocap_d-0.00125", "rules": [[0.97875, 20], [0.96875, 14], [0.95875, 3]], "drop_score": 20, "max_weak_edges": null},
+  {"name": "nocap_d-0.00100", "rules": [[0.979, 20], [0.969, 14], [0.959, 3]], "drop_score": 20, "max_weak_edges": null},
+  {"name": "nocap_d+0.00100", "rules": [[0.981, 20], [0.971, 14], [0.961, 3]], "drop_score": 20, "max_weak_edges": null}
+ ]
+}
