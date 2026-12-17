@@ -23,6 +23,7 @@ include = [
 ]
 
 [tool.setuptools.package-data]
+"nemo_curator.stages.interleaved.pdf.nemotron_parse" = ["parse35.jinja"]
 "nemo_curator.stages.text.experimental.translation" = ["prompts/*.yaml"]
 
 [tool.setuptools.dynamic]

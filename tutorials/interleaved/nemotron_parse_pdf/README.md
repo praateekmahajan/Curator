@@ -1,6 +1,7 @@
 # PDF Extraction Pipeline using Nemotron-Parse
 
-Convert PDFs into structured, interleaved parquet — text blocks, tables, images, and captions in reading order — using **Nemotron-Parse v1.2**.
+Convert PDFs into interleaved Parquet with **Nemotron 3.5 Parse**. The Dynamo
+tutorial runs a single pass per page. The in-process tutorial uses v1.2.
 
 We recommend using NeMo Curator's Dynamo-backed
 `InferenceServer` with the HTTP client stage instead of loading vLLM inside the
@@ -25,7 +26,16 @@ git clone https://github.com/NVIDIA-NeMo/Curator.git
 cd Curator
 pip install uv
 uv sync --extra interleaved_cuda13 --extra inference_server --extra cv2
+uv run --no-sync hf download nvidia/Nemotron-3.5-Parse --local-dir "$PWD/parse35"
+uv pip install beautifulsoup4
+uv pip install --no-deps ./parse35
 ```
+
+Use a trusted [model snapshot](https://huggingface.co/nvidia/Nemotron-3.5-Parse)
+on a shared path. The client uses its generation settings and postprocessor.
+Dynamo installs the same snapshot in its workers for the vLLM plugin. We tested
+Dynamo 1.4.2 with vLLM 0.26.0. The bundled template supplies the image placeholder
+for Dynamo's Rust frontend. Leave the snapshot's chat template unchanged.
 
 OpenCV is required for PDF page rendering and postprocessing but is not part of
 the `all` extra, so the NeMo Curator container does not include it. Inside the
@@ -58,11 +68,12 @@ done
 **Step 2 — Start Dynamo and run the pipeline (recommended):**
 
 ```bash
-uv run python tutorials/interleaved/nemotron_parse_pdf/main.py \
+uv run --no-sync python tutorials/interleaved/nemotron_parse_pdf/main.py \
     --manifest manifest.jsonl \
     --pdf-dir /path/to/pdfs \
     --output-dir /path/to/output \
-    --model-path nvidia/NVIDIA-Nemotron-Parse-v1.2 \
+    --model-path "$PWD/parse35" \
+    --max-tokens 8744 \
     --inference-batch-size 32
 ```
 
@@ -75,7 +86,7 @@ your Ray cluster resources to control which GPUs are used.
 `main.py` always starts Dynamo with vLLM and does not expose a `--backend`
 option.
 
-**Alternative — Run inference in process:**
+**Alternative — Run v1.2 in process** in an environment without the 3.5 vLLM plugin.
 
 ```bash
 uv pip install albumentations==2.0.8  # required by the model's remote processor code
@@ -121,8 +132,9 @@ Each row in the output parquet is one **document element** in reading order:
 | `sample_id` | string | PDF filename without extension |
 | `position` | int | Element index within document |
 | `modality` | string | `text`, `image`, `table`, or `metadata` |
-| `content_type` | string | `text/markdown`, `image/png`, or `application/json` |
-| `text_content` | string | Extracted text (markdown for text/tables) |
+| `content_type` | string | `text/markdown`, `text/html`, `image/png`, or `application/json` |
+| `text_content` | string | Markdown text or table content (HTML for 3.5) |
+| `materialize_error` | string | Reason for an empty or incomplete 3.5 generation, including token limits |
 | `binary_content` | bytes | PNG bytes for image elements |
 | `page_number` | int | Source page (0-indexed) |
 | `url` | string | Source URL from manifest |
@@ -156,4 +168,4 @@ images = [Image.open(io.BytesIO(b)) for b in df[df["modality"] == "image"]["bina
 | `--max-pdfs` | — | Cap total PDFs (for testing) |
 | `--dpi` | 300 | PDF rendering resolution |
 | `--max-pages` | 50 | Max pages per PDF |
-| `--text-in-pic` | off | Predict text inside images (v1.2+ feature) |
+| `--text-in-pic` | off for v1.2 | Predict text inside images. Always enabled for 3.5. |

@@ -22,7 +22,8 @@ import contextlib
 import importlib.metadata
 import io
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
@@ -38,6 +39,7 @@ from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
 
 DEFAULT_MODEL_PATH = "nvidia/NVIDIA-Nemotron-Parse-v1.2"
+PARSE_35_MODEL = "nvidia/Nemotron-3.5-Parse"
 PROMPT_BASE = "</s><s><predict_bbox><predict_classes><output_markdown>"
 DEFAULT_MAX_TOKENS = 8192
 _RECOMMENDED_HTTP_CONCURRENCY = 32
@@ -60,8 +62,18 @@ def _nemotron_parse_sampling_params(max_tokens: int) -> dict[str, Any]:
     return {**_NEMOTRON_PARSE_SAMPLING_PARAMS, "max_tokens": max_tokens}
 
 
-def _nemotron_parse_server_generation_config(max_tokens: int) -> GenerationConfig:
-    sampling_params = _nemotron_parse_sampling_params(max_tokens)
+def is_parse_35(model_path: str) -> bool:
+    """Recognize the Hub ID or a local snapshot containing the 3.5 plugin."""
+    return model_path == PARSE_35_MODEL or Path(model_path, "vllm_tied_patch", "plugin.py").is_file()
+
+
+def _nemotron_parse_server_generation_config(max_tokens: int, *, parse_35: bool = False) -> GenerationConfig:
+    if parse_35:
+        from nemotron_parse.inference import GenerationSettings
+
+        sampling_params = {**asdict(GenerationSettings(max_tokens=max_tokens)), "skip_special_tokens": False}
+    else:
+        sampling_params = _nemotron_parse_sampling_params(max_tokens)
     config_params = {key: value for key, value in sampling_params.items() if key in _OPENAI_GENERATION_CONFIG_FIELDS}
     extra_body = {key: value for key, value in sampling_params.items() if key not in config_params}
     return GenerationConfig(**config_params, extra_kwargs={"extra_body": extra_body})
@@ -144,6 +156,9 @@ class NemotronParseInferenceStage(ProcessingStage[InterleavedBatch, InterleavedB
     resources: Resources = field(default_factory=lambda: Resources(cpus=4.0, gpus=1.0))
 
     def __post_init__(self) -> None:
+        if is_parse_35(self.model_path):
+            msg = "Nemotron Parse 3.5 requires an inference server. Use the Dynamo tutorial or an HTTP endpoint."
+            raise ValueError(msg)
         if self.task_prompt is None:
             self.task_prompt = build_task_prompt(text_in_pic=self.text_in_pic)
 
@@ -440,8 +455,9 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     resources: Resources = field(default_factory=lambda: Resources(cpus=1.0))
 
     def __post_init__(self) -> None:
+        self._parse_35 = is_parse_35(self.model_path or self.model_name)
         if self.task_prompt is None:
-            self.task_prompt = build_task_prompt(text_in_pic=self.text_in_pic)
+            self.task_prompt = build_task_prompt(text_in_pic=self._parse_35 or self.text_in_pic)
         self.max_retries = max(0, int(self.max_retries))
         self.inference_batch_size = int(self.inference_batch_size)
         if self.inference_batch_size < 1:
@@ -453,7 +469,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 "start with 32 concurrent requests per HTTP worker and tune on the target hardware and corpus",
                 self.inference_batch_size,
             )
-        self._generation_config = _nemotron_parse_server_generation_config(self.max_tokens)
+        self._generation_config = _nemotron_parse_server_generation_config(self.max_tokens, parse_35=self._parse_35)
 
     def inputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
@@ -567,13 +583,22 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             )
         )
 
-        result_iter = iter(result.text for result in results)
-        task_df["text_content"] = [next(result_iter) if is_valid else "" for is_valid in valid_mask]
+        result_iter = iter(results)
+        aligned = [next(result_iter) if valid else _HTTPPageResult() for valid in valid_mask]
+        task_df["text_content"] = [result.text for result in aligned]
+        if self._parse_35:
+            task_df["materialize_error"] = [
+                f"Incomplete Parse 3.5 response ({r.finish_reason})"
+                if r.finish_reason not in (None, "stop", "eos") or not r.text.strip()
+                else None
+                for r in aligned
+            ]
 
         metadata = dict(task._metadata)
         metadata["proc_size"] = list(self.proc_size)
         metadata["model_path"] = self.model_path or self.model_name
         metadata["inference_server_endpoint"] = self.endpoint
+        metadata["parse_35"] = self._parse_35
 
         return InterleavedBatch(
             dataset_name=task.dataset_name,

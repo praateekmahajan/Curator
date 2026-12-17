@@ -353,6 +353,9 @@ def build_interleaved_rows(  # noqa: PLR0913
     proc_size: tuple[int, int] = (2048, 1664),
     reorder_floaters: bool = True,
     min_crop_px: int = DEFAULT_MIN_CROP_PX,
+    *,
+    parse_35: bool = False,
+    page_errors: list[str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -366,6 +369,8 @@ def build_interleaved_rows(  # noqa: PLR0913
         reorder_floaters: If True, re-insert Pictures/Captions in reading order
             (needed for v1.1).  If False, preserve raw model output order (v1.2+).
         min_crop_px: Minimum pixel dimension for image crops.
+        parse_35: Parse blocks in original page coordinates.
+        page_errors: Generation failures to preserve instead of emitting partial blocks.
     """
     rows: list[dict[str, Any]] = [
         {
@@ -385,8 +390,15 @@ def build_interleaved_rows(  # noqa: PLR0913
 
     position = 0
     for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
-        canvas = build_canvas(page_img, proc_size)
-        elements = parse_nemotron_output(raw_output)
+        error = page_errors[page_num] if page_errors else None
+        if parse_35:
+            from nemotron_parse import postprocess_document
+
+            canvas = page_img
+            elements = [{"class": None, "content": None}] if error else postprocess_document(raw_output)["blocks"]
+        else:
+            canvas = build_canvas(page_img, proc_size)
+            elements = parse_nemotron_output(raw_output)
 
         if reorder_floaters:
             anchored = [e for e in elements if e["class"] not in ("Picture", "Caption")]
@@ -399,19 +411,19 @@ def build_interleaved_rows(  # noqa: PLR0913
             cls = elem["class"]
             bbox = elem.get("bbox")
             source_ref = json.dumps({"page": page_num, "bbox": bbox})
+            text = elem["content"] if parse_35 else elem["text"]
+            binary = None
 
             if cls == "Picture":
                 modality, content_type = "image", "image/png"
-                cropped = crop_to_bbox(canvas, bbox, proc_size, min_crop_px)
+                cropped = crop_to_bbox(canvas, bbox, (canvas.height, canvas.width), min_crop_px)
                 if cropped is None:
                     continue
-                binary, text = image_to_bytes(cropped), elem.get("text")
+                binary = image_to_bytes(cropped)
             elif cls == "Table":
-                modality, content_type = "table", "text/markdown"
-                binary, text = None, elem["text"]
+                modality, content_type = "table", "text/html" if parse_35 else "text/markdown"
             else:
                 modality, content_type = "text", "text/markdown"
-                binary, text = None, elem["text"]
 
             rows.append(
                 {
@@ -426,6 +438,7 @@ def build_interleaved_rows(  # noqa: PLR0913
                     "page_number": page_num,
                     "pdf_name": pdf_name,
                     "element_class": cls,
+                    "materialize_error": error,
                 }
             )
             position += 1

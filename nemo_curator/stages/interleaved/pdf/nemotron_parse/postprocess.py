@@ -81,6 +81,7 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
 
             page_images = [Image.open(io.BytesIO(b)) for b in sorted_group["binary_content"]]
             page_outputs = [str(t) if t else "" for t in sorted_group["text_content"].tolist()]
+            parse_35 = task._metadata.get("parse_35", False)
 
             all_rows.extend(
                 build_interleaved_rows(
@@ -92,6 +93,10 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
                     proc_size,
                     reorder_floaters=reorder,
                     min_crop_px=self.min_crop_px,
+                    parse_35=parse_35,
+                    page_errors=sorted_group["materialize_error"].to_numpy(na_value=None).tolist()
+                    if parse_35
+                    else None,
                 )
             )
 

@@ -204,9 +204,37 @@ class TestPDFPreprocessStage:
 
         doc = pdfium.PdfDocument.new()
         doc.new_page(width=100, height=100)
-        pdf_bytes = doc.save()
+        pdf_bytes = io.BytesIO()
+        doc.save(pdf_bytes)
         doc.close()
-        return bytes(pdf_bytes)
+        return pdf_bytes.getvalue()
+
+    def test_parse_35_crops_original_page_and_preserves_errors(self):
+        pytest.importorskip("nemotron_parse")
+        import pyarrow as pa
+
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import image_to_bytes, render_pdf_pages
+        from nemo_curator.tasks import InterleavedBatch
+
+        page = render_pdf_pages(self._make_minimal_pdf(), dpi=72)[0]
+        row = {
+            "sample_id": "s",
+            "url": "",
+            "pdf_name": "test.pdf",
+            "binary_content": image_to_bytes(page),
+            "text_content": "<x_0><y_0>Label<x_0.5><y_1><class_Picture>",
+        }
+        data = pa.Table.from_pylist(
+            [dict(row, position=0, materialize_error=None), dict(row, position=1, materialize_error="truncated")]
+        )
+        task = InterleavedBatch(dataset_name="test", data=data, _metadata={"parse_35": True})
+        result = NemotronParsePostprocessStage().process(task)
+        _, picture, failure = result.to_pyarrow().to_pylist()
+        assert Image.open(io.BytesIO(picture["binary_content"])).size == (50, 100)
+        assert picture["text_content"] == "Label"
+        assert failure["page_number"] == 1
+        assert failure["materialize_error"] == "truncated"
+        assert failure["text_content"] is None
 
     def test_pdf_dir_mode(self, tmp_path: Path):
         pdf_dir = tmp_path / "pdfs"
