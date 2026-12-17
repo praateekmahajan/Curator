@@ -419,6 +419,7 @@ def main() -> None:
     )
     parser.add_argument("--grid-start", type=float, default=BAND_EDGES[0], help="lowest threshold reported")
     parser.add_argument("--confirm", nargs="*", default=[], help="step 4 --out of confirmation audits")
+    parser.add_argument("--out", help="where the report and CSVs go (default: the first --audit dir)")
     parser.add_argument("--definition", default="template", choices=list(DEFINITIONS), help="for report.md")
     parser.add_argument(
         "--target-removal", type=float, nargs="+", default=[0.15, 0.20], help="token shares for fixed-removal points"
@@ -429,7 +430,7 @@ def main() -> None:
     parser.add_argument("--min-removal", type=float, default=0.01, help="skip a domain that would lose less")
     parser.add_argument("--min-judged", type=int, default=30, help="judged pairs needed above a threshold")
     args = parser.parse_args()
-    d, out = args.definition, args.audit[0]
+    d, out = args.definition, args.out or args.audit[0]
 
     # Cell ids restart in every audit dir: offset them so the dirs' cells stay distinct.
     draws, cells, offset = [], [], 0

@@ -26,21 +26,27 @@ its docs. A3: a doc's home edges all lie in its one home cluster, so this equals
 doc compared in several clusters (home + probes) is removed if any of them removes it, as A1 treats probe copies.
 
 Writes <out>/<arm>/sweep.csv (one row per config: docs and token shares removed, removed-token share of long docs,
-token share removed per quality bucket) and, for each --write config, <out>/<arm>/<config>/removed_ids/
-(id, doc_id, quality_bucket).
+token share removed per quality bucket) and, for each --write config, <out>/<arm>/<config>/ in the layout of the A1
+lists (pick_threshold.py): kept_ids/ (id, doc_id, quality_bucket), removed_ids/ (id, doc_id, quality_bucket, max_id,
+score: the removed doc's most similar kept neighbour and their cosine, else its most similar neighbour; the pair the
+removal audit judges) and summary.json; the lists are checked against curator_input before the script returns.
 
     python soft_replay.py --sample <sample> [--arms a3 a4] [--configs soft_configs.json] [--write r0.400 ...]
+
+On several nodes: run `--shard I N` on node I = 0..N-1 (every N-th cluster by size; removed ids per arm and config
+go to <out>/shards/I/), then once `--merge N` (no replay) for sweep.csv and --write.
 """
 
 import argparse
 import glob
+import itertools
 import json
 import multiprocessing
 import os
 
 import numpy as np
 import pandas as pd
-from pick_threshold import NAMES, read_columns, write_parts
+from pick_threshold import NAMES, check, read_columns, write_parts
 
 from nemo_curator.stages.deduplication.semantic.weighted import (
     WeightedPruningConfig,
@@ -65,15 +71,29 @@ def visit_rank(arm: str, docs: dict[str, np.ndarray]) -> np.ndarray:
 
 RANK: dict[str, np.ndarray] = {}  # arm -> visit_rank; set before the worker pool forks (shared, read-only)
 CONFIGS: dict[str, WeightedPruningConfig] = {}
+WRITE: set[str] = set()
 
 
-def replay_cluster(path: str) -> dict[str, dict[str, np.ndarray]]:
-    """Removed ids (int32) of one cluster's edge file, per arm and config."""
+def closest_kept(a: np.ndarray, b: np.ndarray, sim: np.ndarray, gone: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Per removed node of undirected edges a-b: its most similar kept neighbour (else most similar one), cosine."""
+    src, dst, sim = np.concatenate([a, b]), np.concatenate([b, a]), np.concatenate([sim, sim])
+    m = gone[src]
+    src, dst, sim = src[m], dst[m], sim[m]
+    order = np.lexsort((-sim, gone[dst], src))  # per removed node: kept neighbours first, then the most similar
+    src, dst, sim = src[order], dst[order], sim[order]
+    first = np.ones(len(src), dtype=bool)
+    first[1:] = src[1:] != src[:-1]
+    return src[first], dst[first], sim[first]
+
+
+def replay_cluster(path: str) -> tuple[dict, dict]:
+    """Removed ids (int32) of one cluster's edge file per arm and config; and per arm and --write config, (removed
+    id, closest kept neighbour id, cosine) from this cluster's edges."""
     edges = read_columns([path], ["id", "neighbor_id", "cosine_sim_score", "via_probe"])
     for c in ("id", "neighbor_id"):
         edges[c] = edges[c].astype(np.int32)  # ids < 2**31 (checked in main)
     local = np.empty(len(next(iter(RANK.values()))), dtype=np.int32)  # id -> the cluster's node 0..n-1
-    out = {}
+    out, pairs = {}, {}
     for arm, rank in RANK.items():
         keep = ~edges["via_probe"] if arm == "a3" else slice(None)
         a, b = edges["id"][keep], edges["neighbor_id"][keep]
@@ -82,9 +102,15 @@ def replay_cluster(path: str) -> dict[str, dict[str, np.ndarray]]:
         local[nodes] = np.arange(len(nodes), dtype=np.int32)
         a, b, sim = unique_edges(local[a], local[b], edges["cosine_sim_score"][keep], len(nodes))
         graph = ordered_graph(a.astype(np.int32), b.astype(np.int32), sim, np.arange(len(nodes)))
+        out[arm], pairs[arm] = {}, {}
+        for name, config in CONFIGS.items():
+            gone = weighted_removals(graph, config)
+            out[arm][name] = nodes[gone].astype(np.int32)
+            if name in WRITE:
+                src, dst, cos = closest_kept(a, b, sim, gone)
+                pairs[arm][name] = (nodes[src], nodes[dst], cos)
         del a, b, sim
-        out[arm] = {name: nodes[weighted_removals(graph, c)].astype(np.int32) for name, c in CONFIGS.items()}
-    return out
+    return out, pairs
 
 
 def main() -> None:
@@ -99,6 +125,8 @@ def main() -> None:
     parser.add_argument(
         "--workers", type=int, default=8, help="clusters replayed at once; the largest (~1B edges) peak at ~100 GB each"
     )
+    parser.add_argument("--shard", type=int, nargs=2, metavar=("I", "N"), help="replay only shard I of N")
+    parser.add_argument("--merge", type=int, metavar="N", help="combine the N shards' removals instead of replaying")
     args = parser.parse_args()
     out = args.out or f"{args.sample}/soft"
     with open(args.configs) as f:
@@ -134,15 +162,39 @@ def main() -> None:
 
     RANK.update({arm: visit_rank(arm, docs) for arm in args.arms})
     CONFIGS.update(configs)
+    WRITE.update(args.write)
     files = glob.glob(f"{args.edges or f'{args.sample}/soft/edges'}/**/*.parquet", recursive=True)
+    files = sorted(files, key=os.path.getsize)[::-1]  # largest clusters first: no long tail
+    if args.shard:
+        files = files[args.shard[0] :: args.shard[1]]
     removed = {arm: {name: [] for name in configs} for arm in args.arms}
-    with multiprocessing.get_context("fork").Pool(args.workers) as pool:  # largest clusters first: no long tail
-        for done, got in enumerate(pool.imap_unordered(replay_cluster, sorted(files, key=os.path.getsize)[::-1]), 1):
-            for arm, by_config in got.items():
-                for name, ids in by_config.items():
-                    removed[arm][name].append(ids)
-            if done % 50 == 0 or done == len(files):
-                print(f"replayed {done}/{len(files)} clusters", flush=True)
+    pairs = {arm: {name: [] for name in args.write} for arm in args.arms}
+    if args.merge:
+        for arm, name, i in itertools.product(args.arms, configs, range(args.merge)):
+            removed[arm][name].append(np.load(f"{out}/shards/{i}/{arm}/{name}.npy"))
+            if name in WRITE:
+                with np.load(f"{out}/shards/{i}/{arm}/{name}.pairs.npz") as z:
+                    pairs[arm][name].append(tuple(z[k] for k in ("id", "max_id", "score")))
+    else:
+        with multiprocessing.get_context("fork").Pool(args.workers) as pool:
+            for done, (got, got_pairs) in enumerate(pool.imap_unordered(replay_cluster, files), 1):
+                for arm, by_config in got.items():
+                    for name, ids in by_config.items():
+                        removed[arm][name].append(ids)
+                    for name, triple in got_pairs[arm].items():
+                        pairs[arm][name].append(triple)
+                if done % 50 == 0 or done == len(files):
+                    print(f"replayed {done}/{len(files)} clusters", flush=True)
+    if args.shard:
+        for arm, by_config in removed.items():
+            os.makedirs(f"{out}/shards/{args.shard[0]}/{arm}", exist_ok=True)
+            for name, ids in by_config.items():
+                np.save(f"{out}/shards/{args.shard[0]}/{arm}/{name}.npy", np.concatenate([np.empty(0, np.int32), *ids]))
+            for name, triples in pairs[arm].items():
+                cols = [np.concatenate([np.empty(0, dt), *(t[k] for t in triples)])
+                        for k, dt in enumerate((np.int64, np.int64, np.float32))]
+                np.savez(f"{out}/shards/{args.shard[0]}/{arm}/{name}.pairs.npz", id=cols[0], max_id=cols[1], score=cols[2])
+        return
     if args.write:
         doc_id = read_columns(sorted(glob.glob(f"{args.sample}/curator_input/*.parquet")), ["doc_id"])["doc_id"][order]
     for arm in args.arms:
@@ -150,7 +202,7 @@ def main() -> None:
         rows = []
         for name in configs:
             gone = np.zeros(num_docs, dtype=bool)
-            gone[np.concatenate(removed[arm].pop(name))] = True
+            gone[np.concatenate([np.empty(0, np.int32), *removed[arm].pop(name)])] = True
             removed_chars = chars[gone].sum()
             by_bucket = np.bincount(bucket[gone], weights=chars[gone], minlength=len(NAMES)) / bucket_chars
             rows.append(
@@ -166,11 +218,36 @@ def main() -> None:
             )
             print(json.dumps(rows[-1]), flush=True)
             if name in args.write:
-                write_parts(
-                    {"id": docs["id"][gone], "doc_id": doc_id[gone], "quality_bucket": bucket[gone]},
-                    f"{out}/{arm}/{name}/removed_ids",
-                )
+                write_lists(f"{out}/{arm}/{name}", gone, pairs[arm].pop(name), docs, doc_id, rows[-1], configs[name])
         pd.DataFrame(rows).to_csv(f"{out}/{arm}/sweep.csv", index=False)
+
+
+def write_lists(  # noqa: PLR0913
+    path: str, gone: np.ndarray, triples: list, docs: dict, doc_id: np.ndarray, row: dict, config: WeightedPruningConfig
+) -> None:
+    """kept_ids/, removed_ids/ (with each removed doc's closest kept neighbour) and summary.json, then check them."""
+    ids, partner, score = (np.concatenate([np.empty(0, dt), *(t[k] for t in triples)])
+                           for k, dt in enumerate((np.int64, np.int64, np.float32)))
+    first = np.lexsort((-score, gone[partner], ids))  # a doc removed in several clusters: kept partner, most similar
+    ids, partner, score = ids[first], partner[first], score[first]
+    one = np.ones(len(ids), dtype=bool)
+    one[1:] = ids[1:] != ids[:-1]
+    ids, partner, score = ids[one], partner[one], score[one]
+    if not np.array_equal(ids, np.flatnonzero(gone)):
+        msg = f"{path}: removed docs and their neighbour pairs disagree"
+        raise ValueError(msg)
+    bucket = docs["quality_bucket"]
+    write_parts({"id": docs["id"][~gone], "doc_id": doc_id[~gone], "quality_bucket": bucket[~gone]}, f"{path}/kept_ids")
+    write_parts(
+        {"id": ids, "doc_id": doc_id[ids], "quality_bucket": bucket[ids], "max_id": partner.astype(np.int64),
+         "score": score.astype(np.float32)},
+        f"{path}/removed_ids",
+    )
+    check(path, doc_id, bucket, gone)
+    with open(f"{path}/summary.json", "w") as f:
+        json.dump({**row, "rules": config.rules, "drop_score": config.drop_score,
+                   "max_weak_edges": config.max_weak_edges, "kept_docs": int((~gone).sum()),
+                   "removed_with_kept_neighbour": float((~gone[partner]).mean())}, f, indent=1)
 
 
 if __name__ == "__main__":

@@ -12,8 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .identify_duplicates import IdentifyDuplicatesStage
-from .ranking import RankingStrategy
-from .workflow import SemanticDeduplicationWorkflow
+import importlib
+from typing import TYPE_CHECKING, Any
 
-__all__ = ["IdentifyDuplicatesStage", "RankingStrategy", "SemanticDeduplicationWorkflow"]
+if TYPE_CHECKING:
+    from .identify_duplicates import IdentifyDuplicatesStage
+    from .ranking import RankingStrategy
+    from .workflow import SemanticDeduplicationWorkflow
+
+# Imported on first use, so CPU-only modules of this package (e.g. weighted) import without RAPIDS.
+_EXPORTS = {
+    "IdentifyDuplicatesStage": ".identify_duplicates",
+    "RankingStrategy": ".ranking",
+    "SemanticDeduplicationWorkflow": ".workflow",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:  # noqa: ANN401
+    if name in _EXPORTS:
+        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
