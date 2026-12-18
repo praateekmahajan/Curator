@@ -408,6 +408,7 @@ def build_interleaved_rows(  # noqa: PLR0913
     page_errors: list[str | None] | None = None,
     source_page_count: int | None = None,
     page_numbers: list[int] | None = None,
+    partial_pages: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -425,6 +426,7 @@ def build_interleaved_rows(  # noqa: PLR0913
         page_errors: Render or inference failures by source page.
         source_page_count: Page count before the cap, or zero for an unreadable PDF.
         page_numbers: Zero-based physical page indices.
+        partial_pages: Physical indices with only partial content.
     """
     info: dict[str, Any] = {"url": url, "pdf_name": pdf_name, "num_pages": len(page_images)}
     rows: list[dict[str, Any]] = [
@@ -477,6 +479,8 @@ def build_interleaved_rows(  # noqa: PLR0913
                     }
                 )
 
+        if partial_pages and page_num in partial_pages and len(rows) > start:
+            info.setdefault("partial_pages", []).append(page_num)
         if parse_35 and len(rows) == start and (error or page_img is not None):
             rows.append(
                 {

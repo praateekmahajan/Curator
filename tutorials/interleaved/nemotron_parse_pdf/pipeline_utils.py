@@ -43,6 +43,7 @@ def create_nemotron_parse_pdf_argparser() -> argparse.ArgumentParser:
         help="HuggingFace model ID or local path",
     )
     parser.add_argument("--pdfs-per-task", type=int, default=10, help="PDFs per processing task")
+    parser.add_argument("--recover-partial", action="store_true", help="Keep capped 3.5 pages if retries fail")
     parser.add_argument(
         "--pages-per-task", type=int, help="3.5 page budget overriding --pdfs-per-task and --max-pages"
     )
@@ -109,6 +110,7 @@ def create_nemotron_parse_pdf_pipeline(
             backend=inprocess_backend,
             pdfs_per_task=args.pdfs_per_task,
             pages_per_task=args.pages_per_task,
+            recover_partial=args.recover_partial,
             max_pdfs=args.max_pdfs,
             dpi=args.dpi,
             max_pages=args.max_pages,
