@@ -170,10 +170,13 @@ Each row in the output parquet is one **document element** in reading order:
 | `url` | string | Source URL from manifest |
 
 For 3.5, the metadata row reports `source_page_count` before the cap, `num_pages`
-selected, `page_numbers`, and zero-based `blank_pages`. The reader skips
+selected, `page_numbers`, zero-based `blank_pages` and `num_elements` (all rows
+after the header, including page errors). The reader skips
 uniform grayscale rasters and pages with at most 32 levels of grayscale contrast
-and no embedded text. Very faint image-only scans may be skipped. Unreadable PDFs
-have an error on the metadata row. Failed pages retain their source number.
+and no embedded text. Very faint image-only scans may be skipped. An unreadable
+PDF produces an error for each requested page, or one metadata error when no
+page numbers are known. A count or selection that disagrees with PDFium fails
+the task. Context-length errors affect only the rejected page.
 
 If PDFium crashes or stalls for 30 seconds on a page, the reader marks that
 page failed and resumes at the next page. After four restarts in one selection,

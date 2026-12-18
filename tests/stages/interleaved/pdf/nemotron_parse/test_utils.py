@@ -289,9 +289,17 @@ class TestBuildInterleavedRowsExtended:
         tiny = {"class": "Chart", "bbox": [0, 0, 0.02, 1], "content": "March"}
         table = {"class": "Table", "content": r"\begin{tabular}"}
         pages = [json.dumps([table, tiny]), json.dumps([{**tiny, "content": ""}])]
-        _, raw, text, failure = build_interleaved_rows(
-            "s", "", "t.pdf", [self._make_img()] * 2, pages, parse_35=True, reorder_floaters=False
+        header, raw, text, failure = build_interleaved_rows(
+            "s",
+            "",
+            "t.pdf",
+            [self._make_img()] * 2,
+            pages,
+            parse_35=True,
+            reorder_floaters=False,
+            partial_pages=[0, 1],
         )
+        assert json.loads(header["text_content"])["partial_pages"] == [0]
         assert (raw["content_type"], raw["text_content"]) == ("text/plain", table["content"])
         assert (text["modality"], text["text_content"]) == ("text", "March")
         assert failure["page_number"] == 1

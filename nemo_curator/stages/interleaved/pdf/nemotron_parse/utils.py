@@ -429,22 +429,12 @@ def build_interleaved_rows(  # noqa: PLR0913
         partial_pages: Physical indices with only partial content.
     """
     info: dict[str, Any] = {"url": url, "pdf_name": pdf_name, "num_pages": len(page_images)}
-    if source_page_count is not None and page_errors and page_numbers:
-        info["source_page_count"] = source_page_count
-        info["page_numbers"] = page_numbers if source_page_count else []
-        info["num_pages"] = len(page_images) if source_page_count else 0
-        info["blank_pages"] = [
-            page_numbers[i] for i, image in enumerate(page_images) if image is None and not page_errors[i]
-        ]
-    if partial_pages:
-        info["partial_pages"] = partial_pages
     rows: list[dict[str, Any]] = [
         {
             "sample_id": sample_id,
             "position": -1,
             "modality": "metadata",
             "content_type": "application/json",
-            "text_content": json.dumps(info),
             "binary_content": None,
             "source_ref": None,
             "url": url,
@@ -454,13 +444,12 @@ def build_interleaved_rows(  # noqa: PLR0913
         }
     ]
 
-    if source_page_count == 0 and page_errors:
-        rows[0]["materialize_error"] = page_errors[0]
-        return rows
-
     for i, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
         page_num = page_numbers[i] if page_numbers else i
         error = page_errors[i] if page_errors else None
+        if page_num == -1:
+            rows[0]["materialize_error"] = error
+            continue
         page = {"sample_id": sample_id, "url": url, "pdf_name": pdf_name, "page_number": page_num}
         start = len(rows)
         if parse_35:
@@ -490,6 +479,8 @@ def build_interleaved_rows(  # noqa: PLR0913
                     }
                 )
 
+        if partial_pages and page_num in partial_pages and len(rows) > start:
+            info.setdefault("partial_pages", []).append(page_num)
         if parse_35 and len(rows) == start and (error or page_img is not None):
             rows.append(
                 {
@@ -502,6 +493,15 @@ def build_interleaved_rows(  # noqa: PLR0913
                 }
             )
 
+    if source_page_count is not None and page_errors and page_numbers:
+        info["source_page_count"] = source_page_count
+        info["page_numbers"] = [] if page_numbers == [-1] else page_numbers
+        info["num_pages"] = len(info["page_numbers"])
+        info["blank_pages"] = [
+            page_numbers[i] for i, image in enumerate(page_images) if image is None and not page_errors[i]
+        ]
+        info["num_elements"] = len(rows) - 1
+    rows[0]["text_content"] = json.dumps(info)
     return rows
 
 

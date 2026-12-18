@@ -159,8 +159,9 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
     _RENDER_TIMEOUT_S: int = 60
 
-    def _render_with_timeout(self, pdf_bytes: bytes, file_name: str, indices: list[int] | None) -> tuple[int, list]:
+    def _render_with_timeout(self, pdf_bytes: bytes, entry: dict, indices: list[int] | None) -> tuple[int, list]:
         """Isolate PDFium hangs in a child. Keep completed pages if the child dies."""
+        file_name = entry["file_name"]
         pages: list = []
         count = size = 0
         # Skip a stalled page and restart on the next one, at most four times.
@@ -171,6 +172,9 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                         images = receive()
                         return len(images), images
                     count = receive()
+                    if entry.get("num_pages") not in (None, count) or (indices and indices[-1] >= count):
+                        msg = f"Manifest does not match {file_name} ({count} pages)"
+                        raise ValueError(msg)
                     size = len(indices) if indices is not None else min(count, self.max_pages)
                     while len(pages) < size:
                         pages.append(receive())
@@ -239,26 +243,30 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
             if indices is not None and len(selected_pages(entry)) > self.max_pages:
                 msg = f"Expected up to {self.max_pages} increasing nonnegative page indices for {file_name}"
                 raise ValueError(msg)
+            sample_id = f"{sample_id}#page={indices[0]}" if indices else sample_id
 
             pdf_bytes = (
                 jsonl_bytes.get(idx) if jsonl_bytes is not None else self._get_pdf_bytes(file_name, entry=entry)
             )
-            count, pages = self._render_with_timeout(pdf_bytes, file_name, indices) if pdf_bytes else (0, [])
+            count, pages = self._render_with_timeout(pdf_bytes, entry, indices) if pdf_bytes else (0, [])
             if not pages:
                 logger.warning(f"Could not read or render {file_name}")
                 if not self.parse_35:
                     continue
+                # A document error has position -1 only when no pages are known.
+                indices = indices or list(range(min(entry.get("num_pages") or 0, self.max_pages))) or [-1]
+                pages = [None] * len(indices)
 
-            for page_num, page_img in enumerate(pages or [None]):
+            for page_num, page_img in enumerate(pages):
                 details = {}
                 if self.parse_35:
                     details["source_page_count"] = count
                     details["materialize_error"] = None
                     if page_img is None:
-                        details["materialize_error"] = "Page render failed" if pages else "PDF read or render failed"
+                        details["materialize_error"] = "Page render failed" if count else "PDF read or render failed"
                 rows.append(
                     {
-                        "sample_id": f"{sample_id}#page={indices[0]}" if indices else sample_id,
+                        "sample_id": sample_id,
                         "position": indices[page_num] if indices else page_num,
                         "modality": "page_image",
                         "content_type": "image/png",

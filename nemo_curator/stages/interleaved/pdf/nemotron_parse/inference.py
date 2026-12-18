@@ -31,7 +31,7 @@ from typing import Any
 import pyarrow as pa
 import torch
 from loguru import logger
-from openai import APIConnectionError, InternalServerError, RateLimitError
+from openai import APIConnectionError, BadRequestError, InternalServerError, RateLimitError
 from packaging.version import Version
 from PIL import Image
 
@@ -440,16 +440,17 @@ def _partial_blocks(raw: str) -> list[dict]:
     opening = re.match(r"<x_[0-9.]+><y_[0-9.]+>", tail)
     if not opening:
         return blocks
-    body = tail[opening.end() :].split("<x_", 1)[0]
-    if r"\begin{tabular}" in body:
+    body, closing, _ = tail[opening.end() :].partition("<x_")
+    cls = "Table" if r"\begin{tabular}" in body else "Text"
+    if closing:
+        text = body
+    elif cls == "Table":
         rows, end, _ = body.rpartition(r"\\")
         if not end:
             return blocks
         text = rows + end + r"\end{tabular}"
-        cls = "Table"
     else:
         text = body.rpartition("\n")[0]
-        cls = "Text"
     if text.strip():
         # The class and far corner follow the text. Never invent a crop.
         content = postprocess_text(text, cls, table_format="HTML")
@@ -565,6 +566,13 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 response = await client.query_model_response(
                     model=self.model_name, messages=messages, generation_config=config
                 )
+            except BadRequestError as exc:
+                if not self._parse_35 or (
+                    exc.code != "context_length_exceeded" and "maximum context length" not in str(exc).lower()
+                ):
+                    raise
+                result.error = "Page exceeds model context length"
+                break
             except (APIConnectionError, InternalServerError, RateLimitError) as exc:
                 if not self._parse_35:
                     raise

@@ -245,6 +245,16 @@ class TestPDFPreprocessStage:
             page.close()
             assert render_page_png(doc, 0, 72)
 
+    def test_parse_35_manifest_must_match_pdf(self, tmp_path: Path):
+        from nemo_curator.tasks import FileGroupTask
+
+        (tmp_path / "test.pdf").write_bytes(self._make_minimal_pdf())
+        pre = PDFPreprocessStage(pdf_dir=str(tmp_path), parse_35=True)
+        for entry in ({"num_pages": 2}, {"selected_page_indices": [1]}):
+            task = FileGroupTask(dataset_name="test", data=[json.dumps({"file_name": "test.pdf", **entry})])
+            with pytest.raises(ValueError, match="Manifest"):
+                pre.process(task)
+
     def test_parse_35_page_accounting(self, tmp_path: Path):
         pytest.importorskip("nemotron_parse")
         import os
@@ -298,6 +308,8 @@ class TestPDFPreprocessStage:
         ):
             result = parse("test.pdf")
             missing = parse("missing.pdf")
+            selected = parse("missing.pdf", [2, 7]).to_pyarrow().to_pylist()
+            assert [row["page_number"] for row in selected if row["materialize_error"]] == [2, 7]
             blank = parse("blank.pdf")
             tail = parse("test.pdf", [2, 4])
             assert request.await_count == 3
@@ -831,6 +843,7 @@ class TestNemotronParseHTTPClientStage:
         from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
             PARSE_35_MODEL,
             NemotronParseHTTPClientStage,
+            _partial_blocks,
         )
 
         def reply(text: str, reason: str = "length") -> SimpleNamespace:
@@ -862,11 +875,14 @@ class TestNemotronParseHTTPClientStage:
         assert "unfinished" not in rows.blocks[0]["content"]
         assert failed.error == "Repetitive output"
         assert not failed.partial
+        assert _partial_blocks(title.split("<class_")[0])[0]["content"] == "Title"
+        closed = _partial_blocks(r"<x_0><y_0>\begin{tabular}{cc}A&B\\C&D\end{tabular}<x_1>")
+        assert "<td>D</td>" in closed[0]["content"]
 
-    def test_parse_35_server_outage_fails_task(self):
+    def test_parse_35_only_isolates_page_errors(self):
         import httpx
         import pyarrow as pa
-        from openai import APIConnectionError
+        from openai import APIConnectionError, BadRequestError
 
         from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
             PARSE_35_MODEL,
@@ -878,14 +894,24 @@ class TestNemotronParseHTTPClientStage:
         task = InterleavedBatch(
             dataset_name="test", data=pa.table({"sample_id": ["p", "p"], "binary_content": [b"png", b"png"]})
         )
-        error = APIConnectionError(request=httpx.Request("POST", stage.endpoint))
-        with (
-            patch(
-                "nemo_curator.models.client.openai_client.AsyncOpenAIClient.query_model_response", side_effect=error
-            ),
-            pytest.raises(RuntimeError, match="All 2 page requests failed"),
-        ):
+        request = httpx.Request("POST", stage.endpoint)
+        api = "nemo_curator.models.client.openai_client.AsyncOpenAIClient.query_model_response"
+        with patch(api, side_effect=APIConnectionError(request=request)), pytest.raises(RuntimeError, match="All 2"):
             stage.process(task)
+        response = httpx.Response(400, request=request)
+        bad = BadRequestError("bad parameter", response=response, body={})
+        with patch(api, side_effect=bad), pytest.raises(BadRequestError):
+            stage.process(task)
+        pytest.importorskip("nemotron_parse")
+        limit = BadRequestError("too long", response=response, body={"code": "context_length_exceeded"})
+        choice = SimpleNamespace(
+            message=SimpleNamespace(content="<x_0><y_0>ok<x_1><y_1><class_Text>"), finish_reason="stop"
+        )
+        good = SimpleNamespace(choices=[choice], usage=SimpleNamespace(completion_tokens=10))
+        with patch(api, side_effect=[good, limit]):
+            rows = stage.process(task).to_pyarrow().to_pylist()
+        assert json.loads(rows[0]["text_content"])[0]["content"] == "ok"
+        assert "context length" in rows[1]["materialize_error"]
 
     def test_terminal_request_failure_raises(self) -> None:
         from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (

@@ -37,12 +37,17 @@ def test_validate_pdf_output(tmp_path: Path) -> None:
         return validate_pdf_output(str(manifest), str(tmp_path))
 
     def shard(name: str, pages: list[int], rows: list[tuple], **extra: list[int]) -> None:
-        info = dict(source_page_count=3, num_pages=len(pages), page_numbers=pages, **extra)
+        info = dict(source_page_count=3, num_pages=len(pages), page_numbers=pages, num_elements=len(rows), **extra)
         info.setdefault("blank_pages", [])
         header = ("metadata", None, json.dumps(info), None)
         data = [header, *rows]
         columns = ("modality", "page_number", "text_content", "materialize_error")
-        table = pa.Table.from_pylist([{"pdf_name": "a.pdf", **dict(zip(columns, row, strict=True))} for row in data])
+        table = pa.Table.from_pylist(
+            [
+                {"pdf_name": "a.pdf", "sample_id": name, "position": i, **dict(zip(columns, row, strict=True))}
+                for i, row in enumerate(data, start=-1)
+            ]
+        )
         pq.write_table(table, tmp_path / name)
 
     shard("a.parquet", [0], [("text", 0, "one", None), ("text", 0, "two", None)], partial_pages=[0])
@@ -50,6 +55,13 @@ def test_validate_pdf_output(tmp_path: Path) -> None:
         check()
     shard("b.parquet", [1, 2], [("text", 2, None, "failed")], blank_pages=[1])
     assert check() == {"pages": 3, "blank": 1, "errors": 1, "partial": 1}
+    path = tmp_path / "a.parquet"
+    header, first, last = pq.read_table(path).to_pylist()
+    for tail in ([], [first], [dict(last, sample_id="other")], [dict(last, text_content=" ")]):
+        pq.write_table(pa.Table.from_pylist([header, first, *tail]), path)
+        with pytest.raises(ValueError, match=r"Missing|Empty"):
+            check()
+    pq.write_table(pa.Table.from_pylist([header, first, last]), path)
     shard("b.parquet", [1, 2], [], blank_pages=[1])
     with pytest.raises(ValueError, match="conflicting"):
         check()
