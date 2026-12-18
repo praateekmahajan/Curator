@@ -21,7 +21,7 @@ import argparse
 from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
-from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import DEFAULT_MAX_TOKENS
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import DEFAULT_MAX_TOKENS, is_parse_35
 
 
 def create_nemotron_parse_pdf_argparser() -> argparse.ArgumentParser:
@@ -129,6 +129,7 @@ def create_nemotron_parse_pdf_pipeline(
         InterleavedParquetWriterStage(
             path=args.output_dir,
             materialize_on_write=False,
+            on_materialize_error="warn" if is_parse_35(args.model_path) else "error",
         )
     )
     return pipeline

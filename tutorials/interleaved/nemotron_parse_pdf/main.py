@@ -23,11 +23,12 @@ from pipeline_utils import create_nemotron_parse_pdf_argparser, create_nemotron_
 from nemo_curator.backends.ray_data import RayDataExecutor
 from nemo_curator.backends.utils import get_available_cpu_gpu_resources
 from nemo_curator.stages.interleaved.pdf.nemotron_parse import create_nemotron_parse_inference_server
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import PARSE_35_MODEL
 
 
 def main() -> None:
     parser = create_nemotron_parse_pdf_argparser()
-    parser.set_defaults(inference_batch_size=32)
+    parser.set_defaults(inference_batch_size=32, model_path=PARSE_35_MODEL)
     args = parser.parse_args()
 
     args.output_dir = os.path.abspath(args.output_dir)

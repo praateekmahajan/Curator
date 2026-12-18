@@ -21,8 +21,11 @@ import base64
 import contextlib
 import importlib.metadata
 import io
+import json
+import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
@@ -38,6 +41,7 @@ from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import InterleavedBatch
 
 DEFAULT_MODEL_PATH = "nvidia/NVIDIA-Nemotron-Parse-v1.2"
+PARSE_35_MODEL = "nvidia/Nemotron-3.5-Parse"
 PROMPT_BASE = "</s><s><predict_bbox><predict_classes><output_markdown>"
 DEFAULT_MAX_TOKENS = 8192
 _RECOMMENDED_HTTP_CONCURRENCY = 32
@@ -58,6 +62,11 @@ _OPENAI_GENERATION_CONFIG_FIELDS = {"max_tokens", "seed", "temperature", "top_p"
 
 def _nemotron_parse_sampling_params(max_tokens: int) -> dict[str, Any]:
     return {**_NEMOTRON_PARSE_SAMPLING_PARAMS, "max_tokens": max_tokens}
+
+
+def is_parse_35(model_path: str) -> bool:
+    """Recognize the Hub ID or a local snapshot containing the 3.5 plugin."""
+    return model_path == PARSE_35_MODEL or Path(model_path, "vllm_tied_patch", "plugin.py").is_file()
 
 
 def _nemotron_parse_server_generation_config(max_tokens: int) -> GenerationConfig:
@@ -144,6 +153,9 @@ class NemotronParseInferenceStage(ProcessingStage[InterleavedBatch, InterleavedB
     resources: Resources = field(default_factory=lambda: Resources(cpus=4.0, gpus=1.0))
 
     def __post_init__(self) -> None:
+        if is_parse_35(self.model_path):
+            msg = "Nemotron Parse 3.5 requires an inference server. Use the Dynamo tutorial or an HTTP endpoint."
+            raise ValueError(msg)
         if self.task_prompt is None:
             self.task_prompt = build_task_prompt(text_in_pic=self.text_in_pic)
 
@@ -410,6 +422,8 @@ class _HTTPPageResult:
     prompt_tokens: int = 0
     output_tokens: int = 0
     finish_reason: str | None = None
+    error: str | None = None
+    blocks: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -421,8 +435,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     served name. We validated ``inference_batch_size=32`` on 8 H100 GPUs as a
     starting point; tune the concurrency on the target hardware and corpus.
     ``proc_size`` must match the served model's image processor.
-    A page request that still fails after client retries raises the whole task,
-    matching in-process inference and preventing partial document output.
+    Parse 3.5 records unusable responses as page errors.
     """
 
     endpoint: str
@@ -440,8 +453,9 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     resources: Resources = field(default_factory=lambda: Resources(cpus=1.0))
 
     def __post_init__(self) -> None:
+        self._parse_35 = is_parse_35(self.model_path or self.model_name)
         if self.task_prompt is None:
-            self.task_prompt = build_task_prompt(text_in_pic=self.text_in_pic)
+            self.task_prompt = build_task_prompt(text_in_pic=self._parse_35 or self.text_in_pic)
         self.max_retries = max(0, int(self.max_retries))
         self.inference_batch_size = int(self.inference_batch_size)
         if self.inference_batch_size < 1:
@@ -463,6 +477,27 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
 
     def ray_stage_spec(self) -> dict[str, Any]:
         return {"is_actor_stage": False}
+
+    def _parse_35_response(self, result: _HTTPPageResult, tokens: int) -> str | None:
+        """Parse once and return the error, if any."""
+        from nemotron_parse import postprocess_document
+
+        capped = tokens >= self.max_tokens or result.finish_reason == "length"
+        if capped:
+            return "Incomplete Parse 3.5 response (length)"
+        if result.finish_reason not in ("stop", "eos", "length") or tokens < 1:
+            return f"Incomplete Parse 3.5 response ({result.finish_reason})"
+        # The parser deduplicates blocks and drops unfinished text, hiding loops.
+        text = re.sub(r"<(?:[xy]_[0-9.]+|class_[^>]+)>", "", result.text)
+        if re.search(r"(.{20,128})\1{19}", text, re.DOTALL):
+            return "Repetitive output"
+        try:
+            result.blocks = postprocess_document(result.text)["blocks"]
+        except (ValueError, IndexError, OverflowError):
+            return "Invalid Parse 3.5 output"
+        if not any(b["content"].strip() or b["class"] in ("Picture", "Chart") for b in result.blocks):
+            return "No parseable blocks"
+        return None
 
     async def _query_page(
         self,
@@ -487,12 +522,15 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
 
         choice = response.choices[0] if response.choices else None
         usage = response.usage
-        return _HTTPPageResult(
+        result = _HTTPPageResult(
             text=str(getattr(getattr(choice, "message", None), "content", "") or ""),
             prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
             output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
             finish_reason=getattr(choice, "finish_reason", None),
         )
+        if self._parse_35:
+            result.error = self._parse_35_response(result, result.output_tokens)
+        return result
 
     async def _query_pages(self, images: list[tuple[bytes, str]]) -> list[_HTTPPageResult]:
         client = AsyncOpenAIClient(
@@ -503,12 +541,16 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             base_url=self.endpoint.rstrip("/"),
             timeout=self.request_timeout_s,
         )
+
+        # The HTTP client limits requests only after the page has been base64-encoded.
+        slots = asyncio.Semaphore(self.inference_batch_size)
+
+        async def query(data: bytes, content_type: str) -> _HTTPPageResult:
+            async with slots:
+                return await self._query_page(client, data, content_type)
+
         try:
-            return list(
-                await asyncio.gather(
-                    *(self._query_page(client, image_bytes, content_type) for image_bytes, content_type in images)
-                )
-            )
+            return list(await asyncio.gather(*(query(data, mime) for data, mime in images)))
         finally:
             if hasattr(client, "client"):
                 with contextlib.suppress(Exception):
@@ -552,11 +594,11 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             if is_valid:
                 images.append((image_bytes, str(row.get("content_type") or "image/png")))
 
-        if not images:
+        if not images and not self._parse_35:
             return None
 
         request_start = time.perf_counter()
-        results = asyncio.run(self._query_pages(images))
+        results = asyncio.run(self._query_pages(images)) if images else []
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(
@@ -567,13 +609,24 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             )
         )
 
-        result_iter = iter(result.text for result in results)
-        task_df["text_content"] = [next(result_iter) if is_valid else "" for is_valid in valid_mask]
+        result_iter = iter(results)
+        aligned = [next(result_iter) if valid else _HTTPPageResult() for valid in valid_mask]
+        if self._parse_35:
+            task_df["text_content"] = [
+                json.dumps(r.blocks, ensure_ascii=False) if not r.error else "" for r in aligned
+            ]
+            errors = task_df["materialize_error"].tolist() if "materialize_error" in task_df else [None] * len(aligned)
+            task_df["materialize_error"] = [
+                r.error if valid else error for r, valid, error in zip(aligned, valid_mask, errors, strict=True)
+            ]
+        else:
+            task_df["text_content"] = [result.text for result in aligned]
 
         metadata = dict(task._metadata)
         metadata["proc_size"] = list(self.proc_size)
         metadata["model_path"] = self.model_path or self.model_name
         metadata["inference_server_endpoint"] = self.endpoint
+        metadata["parse_35"] = self._parse_35
 
         return InterleavedBatch(
             dataset_name=task.dataset_name,
