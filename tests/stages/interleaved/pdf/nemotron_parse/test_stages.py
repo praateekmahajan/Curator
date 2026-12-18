@@ -838,6 +838,47 @@ class TestNemotronParseHTTPClientStage:
         temperatures = [call.kwargs["generation_config"].temperature for call in request.await_args_list]
         assert temperatures == [0, 0, 0.2, 0.5, 0, 0.2, 0.5]
 
+    def test_recover_partial_only_after_retries(self):
+        pytest.importorskip("nemotron_parse")
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
+            PARSE_35_MODEL,
+            NemotronParseHTTPClientStage,
+            _partial_blocks,
+        )
+
+        def reply(text: str, reason: str = "length") -> SimpleNamespace:
+            choice = SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=reason)
+            return SimpleNamespace(choices=[choice], usage=SimpleNamespace(completion_tokens=20))
+
+        title = "<x_0><y_0>Title<x_1><y_1><class_Text>"
+        lines = reply(title + "<x_0><y_0>Whole line.\nunfinished")
+        table = reply(r"<x_0><y_0>\begin{tabular}{cc} A & B \\ unfinished")
+        loop = reply(title * 250)
+        stage = NemotronParseHTTPClientStage(
+            endpoint="http://localhost", model_name=PARSE_35_MODEL, recover_partial=True
+        )
+        request = AsyncMock(
+            side_effect=[lines, reply(title, "stop"), lines, loop, loop, table, loop, loop, loop, loop, loop]
+        )
+        client = SimpleNamespace(query_model_response=request)
+        full, text, rows, failed = [asyncio.run(stage._query_page(client, b"png", "image/png")) for _ in range(4)]
+        assert not full.partial
+        assert not full.error
+        assert len(full.blocks) == 1
+        assert text.partial
+        assert not text.error
+        assert text.retries == 2
+        assert [b["content"] for b in text.blocks] == ["Title", "Whole line."]
+        assert rows.partial
+        assert rows.blocks[0]["bbox"] is None
+        assert "<td>B</td>" in rows.blocks[0]["content"]
+        assert "unfinished" not in rows.blocks[0]["content"]
+        assert failed.error == "Repetitive output"
+        assert not failed.partial
+        assert _partial_blocks(title.split("<class_")[0])[0]["content"] == "Title"
+        closed = _partial_blocks(r"<x_0><y_0>\begin{tabular}{cc}A&B\\C&D\end{tabular}<x_1>")
+        assert "<td>D</td>" in closed[0]["content"]
+
     def test_parse_35_only_isolates_page_errors(self):
         import httpx
         import pyarrow as pa

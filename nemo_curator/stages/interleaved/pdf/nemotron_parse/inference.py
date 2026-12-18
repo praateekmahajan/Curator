@@ -427,6 +427,35 @@ class _HTTPPageResult:
     retries: int = 0
     blocks: list[dict] = field(default_factory=list)
     request_failed: bool = False
+    partial: bool = False
+
+
+def _partial_blocks(raw: str) -> list[dict]:
+    """Keep closed blocks and whole lines or table rows in the last open block."""
+    from nemotron_parse import postprocess_document
+    from nemotron_parse.postprocessing import postprocess_text
+
+    blocks = postprocess_document(raw)["blocks"]
+    tail = re.split(r"<class_[^>]+>", raw)[-1].lstrip()
+    opening = re.match(r"<x_[0-9.]+><y_[0-9.]+>", tail)
+    if not opening:
+        return blocks
+    body, closing, _ = tail[opening.end() :].partition("<x_")
+    cls = "Table" if r"\begin{tabular}" in body else "Text"
+    if closing:
+        text = body
+    elif cls == "Table":
+        rows, end, _ = body.rpartition(r"\\")
+        if not end:
+            return blocks
+        text = rows + end + r"\end{tabular}"
+    else:
+        text = body.rpartition("\n")[0]
+    if text.strip():
+        # The class and far corner follow the text. Never invent a crop.
+        content = postprocess_text(text, cls, table_format="HTML")
+        blocks.append({"class": cls, "content": content, "bbox": None})
+    return blocks
 
 
 @dataclass
@@ -439,6 +468,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     starting point; tune the concurrency on the target hardware and corpus.
     ``proc_size`` must match the served model's image processor.
     Parse 3.5 retries unusable pages with sampling, then records page failures.
+    With recover_partial, retain usable capped output only if retries fail.
     Earlier models raise on exhausted request retries.
     """
 
@@ -450,6 +480,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     request_timeout_s: float = 300.0
     max_retries: int = 3
     retry_base_delay_s: float = 1.0
+    recover_partial: bool = field(default=False, kw_only=True)
     inference_batch_size: int = 4
     max_tokens: int = DEFAULT_MAX_TOKENS
     proc_size: tuple[int, int] = (2048, 1664)
@@ -487,7 +518,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         from nemotron_parse import postprocess_document
 
         capped = tokens >= self.max_tokens or result.finish_reason == "length"
-        if capped:
+        if capped and not self.recover_partial:
             return "Incomplete Parse 3.5 response (length)"
         if result.finish_reason not in ("stop", "eos", "length") or tokens < 1:
             return f"Incomplete Parse 3.5 response ({result.finish_reason})"
@@ -496,11 +527,12 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         if re.search(r"(.{20,128})\1{19}", text, re.DOTALL):
             return "Repetitive output"
         try:
-            result.blocks = postprocess_document(result.text)["blocks"]
+            result.blocks = _partial_blocks(result.text) if capped else postprocess_document(result.text)["blocks"]
         except (ValueError, IndexError, OverflowError):
             return "Invalid Parse 3.5 output"
         if not any(b["content"].strip() or b["class"] in ("Picture", "Chart") for b in result.blocks):
             return "No parseable blocks"
+        result.partial = capped
         return None
 
     async def _query_page(
@@ -520,6 +552,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             }
         ]
         result = _HTTPPageResult()
+        fallback = None
         config = self._generation_config
         temperatures = (config.temperature, 0.2, 0.5) if self._parse_35 else (config.temperature,)
         for attempt, temperature in enumerate(temperatures):
@@ -554,7 +587,14 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             result.finish_reason = getattr(choice, "finish_reason", None)
             result.error = self._parse_35_response(result, tokens) if self._parse_35 else None
             if not result.error:
-                return result
+                if not result.partial:
+                    return result
+                fallback = fallback or (result.text, result.finish_reason, result.blocks)
+        if fallback:
+            result.text, result.finish_reason, result.blocks = fallback
+            result.partial = True
+            result.error = None
+            result.request_failed = False
         return result
 
     async def _query_pages(self, images: list[tuple[bytes, str]]) -> list[_HTTPPageResult]:
@@ -601,7 +641,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             "total_output_chars": total_output_chars,
             "num_output_length_truncated": float(sum(result.finish_reason == "length" for result in results)),
             "num_page_retries": float(sum(result.retries for result in results)),
-            "num_recovered_pages": float(sum(r.retries > 0 and not r.error for r in results)),
+            "num_recovered_pages": float(sum(r.retries > 0 and not r.error and not r.partial for r in results)),
+            "num_partial_pages": float(sum(r.partial for r in results)),
             "num_empty_outputs": float(sum(not result.text.strip() for result in results)),
         }
 
@@ -642,6 +683,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         result_iter = iter(results)
         aligned = [next(result_iter) if valid else _HTTPPageResult() for valid in valid_mask]
         if self._parse_35:
+            if self.recover_partial:
+                task_df["partial"] = [r.partial for r in aligned]
             task_df["text_content"] = [
                 json.dumps(r.blocks, ensure_ascii=False) if not r.error else "" for r in aligned
             ]

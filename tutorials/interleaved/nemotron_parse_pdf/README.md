@@ -179,6 +179,11 @@ The task fails if all requests exhaust transport retries. The tutorial keeps
 individual failures in Parquet with `on_materialize_error="warn"`. Check
 `materialize_error` before consuming the output.
 
+With `--recover-partial`, if no complete attempt succeeds, the first usable
+length-limited response supplies closed blocks and complete lines or table
+rows. The unfinished block has no bounding box. The metadata row lists these
+source indices in `partial_pages`. Repetitive output is still rejected.
+
 **Read the output:**
 
 ```python
