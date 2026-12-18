@@ -77,6 +77,23 @@ def test_nemotron_parse_attention_backend_compatibility(
 
 
 class TestPDFPartitioningStage:
+    def test_page_budget(self, tmp_path: Path):
+        manifest = tmp_path / "input.jsonl"
+        manifest.write_text(
+            '{"file_name":"a.pdf","num_pages":5,"url":"a"}\n{"file_name":"b.pdf","selected_page_indices":[2,7]}\n'
+        )
+        tasks = PDFPartitioningStage(str(manifest), pages_per_task=3).process(_empty_task())
+        assert [[json.loads(x)["selected_page_indices"] for x in t.data] for t in tasks] == [
+            [[0, 1, 2]],
+            [[3, 4], [2]],
+            [[7]],
+        ]
+        assert json.loads(tasks[1].data[0])["url"] == "a"
+        assert tasks[1]._metadata["source_files"] == tasks[1].data
+        manifest.write_text('{"file_name":"unknown.pdf"}')
+        with pytest.raises(ValueError, match="num_pages"):
+            PDFPartitioningStage(str(manifest), pages_per_task=3).process(_empty_task())
+
     def test_worker_defaults(self, tmp_path: Path):
         manifest = tmp_path / "manifest.jsonl"
         manifest.write_text(json.dumps({"file_name": "a.pdf"}) + "\n")
@@ -228,6 +245,16 @@ class TestPDFPreprocessStage:
             page.close()
             assert render_page_png(doc, 0, 72)
 
+    def test_parse_35_manifest_must_match_pdf(self, tmp_path: Path):
+        from nemo_curator.tasks import FileGroupTask
+
+        (tmp_path / "test.pdf").write_bytes(self._make_minimal_pdf())
+        pre = PDFPreprocessStage(pdf_dir=str(tmp_path), parse_35=True)
+        for entry in ({"num_pages": 2}, {"selected_page_indices": [1]}):
+            task = FileGroupTask(dataset_name="test", data=[json.dumps({"file_name": "test.pdf", **entry})])
+            with pytest.raises(ValueError, match="Manifest"):
+                pre.process(task)
+
     def test_parse_35_page_accounting(self, tmp_path: Path):
         pytest.importorskip("nemotron_parse")
         import os
@@ -257,8 +284,10 @@ class TestPDFPreprocessStage:
             path=str(tmp_path), materialize_on_write=False, on_materialize_error="warn"
         )
 
-        def parse(name: str) -> InterleavedBatch:
-            task = FileGroupTask(dataset_name="test", data=[json.dumps({"file_name": name})])
+        def parse(name: str, indices: list[int] | None = None) -> InterleavedBatch:
+            task = FileGroupTask(
+                dataset_name="test", data=[json.dumps({"file_name": name, "selected_page_indices": indices})]
+            )
             return NemotronParsePostprocessStage().process(client.process(pre.process(task)))
 
         render = utils._render_page
@@ -279,8 +308,14 @@ class TestPDFPreprocessStage:
         ):
             result = parse("test.pdf")
             missing = parse("missing.pdf")
+            selected = parse("missing.pdf", [2, 7]).to_pyarrow().to_pylist()
+            assert [row["page_number"] for row in selected if row["materialize_error"]] == [2, 7]
             blank = parse("blank.pdf")
-            assert request.await_count == 2
+            tail = parse("test.pdf", [2, 4])
+            assert request.await_count == 3
+        metadata, page_row = tail.to_pyarrow().to_pylist()
+        assert json.loads(metadata["text_content"])["blank_pages"] == [2]
+        assert page_row["page_number"] == json.loads(page_row["source_ref"])["page"] == 4
         header, picture, failure, last = result.to_pyarrow().to_pylist()
         info = json.loads(header["text_content"])
         assert (info["num_pages"], info["source_page_count"], info["blank_pages"]) == (4, 5, [2])

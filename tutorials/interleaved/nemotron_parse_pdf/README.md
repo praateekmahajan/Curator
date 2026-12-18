@@ -123,13 +123,33 @@ The pipeline supports three input formats selected by a mutually exclusive flag:
 | `--zip-base-dir PATH` | CC-MAIN-style numbered zip archives |
 | `--jsonl-base-dir PATH` | GitHub-style JSONL with base64-encoded PDFs |
 
+For Parse 3.5, pass `--pages-per-task 50` with one counted record per PDF,
+such as `{"file_name":"report.pdf","num_pages":125}`. The partitioner packs
+short PDFs together and splits long ones in manifest order. This replaces
+both `--pdfs-per-task` and `--max-pages`. Use the full physical page count.
+
+To select specific pages, supply `selected_page_indices` instead. The page
+budget also works with these selections. Without a budget, each selection
+must fit within `--max-pages`.
+Use increasing, zero-based indices.
+These two samples cover a five-page PDF with `--max-pages 3`.
+
+```jsonl
+{"file_name":"report.pdf","selected_page_indices":[0,1,2]}
+{"file_name":"report.pdf","selected_page_indices":[3,4]}
+```
+
+The 3.5 reader appends `#page=<first index>` to each selected sample ID.
+Use `pdf_name`, `page_number`, then `position` to read the elements in source
+order across shards. Leave the field out to read the first `--max-pages` pages.
+
 ## Output schema
 
 Each row in the output parquet is one **document element** in reading order:
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `sample_id` | string | PDF filename without extension |
+| `sample_id` | string | PDF filename without extension, with a suffix for explicit page selections |
 | `position` | int | Element index within document |
 | `modality` | string | `text`, `image`, `table`, or `metadata` |
 | `content_type` | string | `text/markdown`, `text/html`, `text/plain`, `image/png`, or `application/json` |
@@ -143,12 +163,15 @@ For 3.5, the metadata row reports `source_page_count` before the cap, `num_pages
 selected, `page_numbers`, zero-based `blank_pages` and `num_elements` (all rows
 after the header, including page errors). The reader skips
 uniform grayscale rasters and pages with at most 32 levels of grayscale contrast
-and no embedded text. Very faint image-only scans may be skipped. Unreadable PDFs
-have an error on the metadata row. Context-length errors affect only the rejected page.
+and no embedded text. Very faint image-only scans may be skipped. An unreadable
+PDF produces an error for each requested page, or one metadata error when no
+page numbers are known. A count or selection that disagrees with PDFium fails
+the task. Context-length errors affect only the rejected page.
 
 If PDFium crashes or stalls for 30 seconds on a page, the reader marks that
 page failed and resumes at the next page. After four restarts in one selection,
-it marks any remaining pages failed.
+it marks any remaining pages failed. To retry slow pages separately, select
+their indices and raise `page_timeout_s` on `PDFPreprocessStage`.
 
 The first request is greedy with a repetition penalty of 1.1. Only truncated,
 unparseable, or repetitive pages are retried at temperatures 0.2 and 0.5.
