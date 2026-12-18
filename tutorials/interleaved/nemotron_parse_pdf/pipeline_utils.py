@@ -21,7 +21,7 @@ import argparse
 from nemo_curator.pipeline import Pipeline
 from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse import NemotronParsePDFReader
-from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import DEFAULT_MAX_TOKENS
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import DEFAULT_MAX_TOKENS, is_parse_35
 
 
 def create_nemotron_parse_pdf_argparser() -> argparse.ArgumentParser:
@@ -43,6 +43,10 @@ def create_nemotron_parse_pdf_argparser() -> argparse.ArgumentParser:
         help="HuggingFace model ID or local path",
     )
     parser.add_argument("--pdfs-per-task", type=int, default=10, help="PDFs per processing task")
+    parser.add_argument("--recover-partial", action="store_true", help="Keep capped 3.5 pages if retries fail")
+    parser.add_argument(
+        "--pages-per-task", type=int, help="3.5 page budget overriding --pdfs-per-task and --max-pages"
+    )
     parser.add_argument("--max-pdfs", type=int, default=None, help="Limit total PDFs (for testing)")
     parser.add_argument("--dpi", type=int, default=300, help="PDF rendering resolution")
     parser.add_argument("--max-pages", type=int, default=50, help="Max pages per PDF")
@@ -105,6 +109,8 @@ def create_nemotron_parse_pdf_pipeline(
             model_path=args.model_path,
             backend=inprocess_backend,
             pdfs_per_task=args.pdfs_per_task,
+            pages_per_task=args.pages_per_task,
+            recover_partial=args.recover_partial,
             max_pdfs=args.max_pdfs,
             dpi=args.dpi,
             max_pages=args.max_pages,
@@ -129,6 +135,7 @@ def create_nemotron_parse_pdf_pipeline(
         InterleavedParquetWriterStage(
             path=args.output_dir,
             materialize_on_write=False,
+            on_materialize_error="warn" if is_parse_35(args.model_path) else "error",
         )
     )
     return pipeline

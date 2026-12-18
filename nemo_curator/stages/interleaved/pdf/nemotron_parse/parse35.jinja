@@ -1,0 +1,7 @@
+{# Dynamo receives content arrays. The image placeholder must precede the task tokens. #}
+{%- for part in messages[0].content if part.type == 'image_url' or part.type == 'image' -%}
+    {{- '<pad>\n' -}}
+{%- endfor -%}
+{%- for part in messages[0].content if part.type == 'text' -%}
+    {{- part.text -}}
+{%- endfor -%}

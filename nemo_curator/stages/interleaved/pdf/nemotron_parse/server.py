@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Literal
 
 from nemo_curator.core.serve import (
@@ -27,6 +28,7 @@ from nemo_curator.core.serve import (
 )
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
     DEFAULT_MODEL_PATH,
+    is_parse_35,
     set_nemotron_parse_attention_backend,
 )
 
@@ -71,11 +73,24 @@ def create_nemotron_parse_inference_server(  # noqa: PLR0913
         "runtime_env": {"uv": {"packages": ["albumentations==2.0.8"]}},
     }
 
+    dynamo_kwargs: dict[str, Any] = {"enable_multimodal": True}
+    if is_parse_35(model_path):
+        from nemo_curator.utils.vllm_utils import resolve_local_model_path
+
+        if backend != "dynamo":
+            msg = "Managed Nemotron Parse 3.5 requires Dynamo"
+            raise ValueError(msg)
+        snapshot = str(Path(resolve_local_model_path(model_path)).resolve())
+        model_kwargs["model_identifier"] = snapshot
+        model_kwargs["model_name"] = model_name or model_path
+        model_kwargs["runtime_env"] = {"uv": {"packages": [snapshot]}}
+        resolved_engine_kwargs.setdefault("max_model_len", 16384)
+        dynamo_kwargs["custom_jinja_template"] = str(Path(__file__).with_name("parse35.jinja"))
     if backend == "dynamo":
         model = DynamoVLLMModelConfig(
             **model_kwargs,
             num_replicas=num_replicas,
-            dynamo_kwargs={"enable_multimodal": True},
+            dynamo_kwargs=dynamo_kwargs,
         )
         server_config = DynamoServerConfig(
             request_plane="tcp",

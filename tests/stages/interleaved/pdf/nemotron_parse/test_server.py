@@ -14,10 +14,23 @@
 
 """Tests for Nemotron-Parse inference-server configuration."""
 
+from pathlib import Path
+
 import pytest
+from jinja2 import Template
 
 from nemo_curator.core.serve import DynamoServerConfig, DynamoVLLMModelConfig, RayServeModelConfig
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.server import create_nemotron_parse_inference_server
+
+
+def test_parse_35_dynamo_template_places_image_before_task(tmp_path: Path) -> None:
+    plugin = tmp_path / "vllm_tied_patch" / "plugin.py"
+    plugin.parent.mkdir()
+    plugin.touch()
+    model = create_nemotron_parse_inference_server(model_path=str(tmp_path)).models[0]
+    template = Template(Path(model.dynamo_kwargs["custom_jinja_template"]).read_text())
+    parts = [{"type": "text", "text": "</s><s><predict_bbox>"}, {"type": "image_url", "image_url": {"url": "data:"}}]
+    assert template.render(messages=[{"role": "user", "content": parts}]) == "<pad>\n</s><s><predict_bbox>"
 
 
 def test_dynamo_server_has_pdf_defaults_and_overrides() -> None:

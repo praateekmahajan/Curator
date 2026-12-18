@@ -19,23 +19,29 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import pandas as pd
 import pyarrow as pa
 from loguru import logger
 
 from nemo_curator.stages.base import ProcessingStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import selected_pages
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     extract_pdf_from_jsonl,
     extract_pdf_from_zip,
     extract_pdfs_from_jsonl_batch,
     image_to_bytes,
+    render_page_png,
     render_pdf_pages,
 )
+from nemo_curator.stages.interleaved.utils.schema import align_interleaved_table
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import FileGroupTask, InterleavedBatch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 
 @dataclass
@@ -72,6 +78,10 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         Resolution for PDF page rendering.
     max_pages
         Maximum number of pages to render per PDF.
+    parse_35
+        Preserve failed pages and skip uniform pages before inference.
+    page_timeout_s
+        Maximum wait per Parse 3.5 page before restarting PDFium.
     """
 
     zip_base_dir: str | None = None
@@ -79,6 +89,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
     jsonl_base_dir: str | None = None
     dpi: int = 300
     max_pages: int = 50
+    parse_35: bool = field(default=False, kw_only=True)
+    page_timeout_s: float = field(default=30, kw_only=True)
     name: str = "pdf_preprocess"
     resources: Resources = field(default_factory=lambda: Resources(cpus=2.0))
 
@@ -145,50 +157,73 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
         return results
 
-    _RENDER_TIMEOUT_S: int = 60  # hard limit per PDF render; kills hung C-extension
+    _RENDER_TIMEOUT_S: int = 60
 
-    def _render_with_timeout(self, pdf_bytes: bytes, file_name: str) -> list:
-        """Render PDF with a process-based timeout.
+    def _render_with_timeout(self, pdf_bytes: bytes, entry: dict, indices: list[int] | None) -> tuple[int, list]:
+        """Isolate PDFium hangs in a child. Keep completed pages if the child dies."""
+        file_name = entry["file_name"]
+        pages: list = []
+        count = size = 0
+        # Skip a stalled page and restart on the next one, at most four times.
+        for _ in range(5):
+            try:
+                with self._renderer(pdf_bytes, indices, len(pages)) as receive:
+                    if not self.parse_35:
+                        images = receive()
+                        return len(images), images
+                    count = receive()
+                    if entry.get("num_pages") not in (None, count) or (indices and indices[-1] >= count):
+                        msg = f"Manifest does not match {file_name} ({count} pages)"
+                        raise ValueError(msg)
+                    size = len(indices) if indices is not None else min(count, self.max_pages)
+                    while len(pages) < size:
+                        pages.append(receive())
+            except (EOFError, OSError) as exc:
+                if not count:
+                    logger.warning(f"Could not open or render {file_name}: {type(exc).__name__}")
+                    return 0, []
+                index = indices[len(pages)] if indices is not None else len(pages)
+                logger.warning(f"Render failed on page {index} of {file_name}: {type(exc).__name__}")
+                pages.append(None)
+            if len(pages) == size:
+                break
+        return count, pages + [None] * (size - len(pages))
 
-        SIGALRM cannot be used here because Xenna runs stage workers in non-main
-        threads and signal.signal() is restricted to the main thread.  Instead we
-        fork a child process (inheriting pdf_bytes via copy-on-write) and kill it
-        if it exceeds the timeout, which reliably escapes any C-extension hang.
-        """
-        dpi = self.dpi
-        max_pages = self.max_pages
-
+    @contextmanager
+    def _renderer(self, pdf_bytes: bytes, indices: list[int] | None, start: int) -> Iterator[Callable[[], Any]]:
+        # A pipe keeps one encoded page in flight and reports EOF on a native crash.
         ctx = multiprocessing.get_context("fork")
-        result_q: multiprocessing.Queue = ctx.Queue()
+        reader, writer = ctx.Pipe(duplex=False)
 
         def _worker() -> None:
-            try:
-                pages = render_pdf_pages(pdf_bytes, dpi=dpi, max_pages=max_pages)
-                result_q.put(pages)
-            except Exception:  # noqa: BLE001
-                result_q.put([])
+            if not self.parse_35:
+                writer.send(render_pdf_pages(pdf_bytes, dpi=self.dpi, max_pages=self.max_pages))
+                return
+
+            import pypdfium2 as pdfium
+
+            with pdfium.PdfDocument(pdf_bytes) as doc:
+                writer.send(len(doc))
+                selected = indices if indices is not None else range(min(len(doc), self.max_pages))
+                for index in selected[start:]:
+                    writer.send(render_page_png(doc, index, self.dpi))
+
+        def receive() -> Any:  # noqa: ANN401
+            if not reader.poll(self.page_timeout_s if self.parse_35 else self._RENDER_TIMEOUT_S):
+                raise TimeoutError
+            return reader.recv()
 
         proc = ctx.Process(target=_worker)
         proc.start()
-        # Drain the queue BEFORE joining. If we join first, the child can
-        # deadlock: after result_q.put(pages) the internal feeder thread must
-        # flush all serialized data through the OS pipe; with 50 pages at
-        # 300 DPI the pipe fills up and the feeder stalls until the parent
-        # reads. Since the parent is blocked in join(), neither side makes
-        # progress and the 60 s timeout fires on a perfectly valid render.
+        writer.close()
         try:
-            pages = result_q.get(timeout=self._RENDER_TIMEOUT_S)
-        except Exception:  # noqa: BLE001
-            pages = []
-        proc.join(timeout=2)
-        if proc.is_alive():
-            proc.kill()
-            proc.join()
-            if not pages:
-                logger.warning(f"Render timed out ({self._RENDER_TIMEOUT_S}s) for {file_name}, skipping")
-                return []
-            logger.debug(f"Forcibly cleaned up render process for {file_name} (result was obtained)")
-        return pages
+            yield receive
+        finally:
+            reader.close()
+            proc.join(timeout=1)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
 
     def process(self, task: FileGroupTask) -> InterleavedBatch | None:
         rows: list[dict[str, Any]] = []
@@ -204,30 +239,40 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
             file_name = entry["file_name"]
             url = entry.get("url", "")
             sample_id = file_name.rsplit(".", 1)[0]
+            indices = entry.get("selected_page_indices") if self.parse_35 else None
+            if indices is not None and len(selected_pages(entry)) > self.max_pages:
+                msg = f"Expected up to {self.max_pages} increasing nonnegative page indices for {file_name}"
+                raise ValueError(msg)
+            sample_id = f"{sample_id}#page={indices[0]}" if indices else sample_id
 
-            if jsonl_bytes is not None:
-                pdf_bytes = jsonl_bytes.get(idx)
-            else:
-                pdf_bytes = self._get_pdf_bytes(file_name, entry=entry)
-            if pdf_bytes is None:
-                logger.warning(f"Could not read PDF: {file_name}")
-                continue
+            pdf_bytes = (
+                jsonl_bytes.get(idx) if jsonl_bytes is not None else self._get_pdf_bytes(file_name, entry=entry)
+            )
+            count, pages = self._render_with_timeout(pdf_bytes, entry, indices) if pdf_bytes else (0, [])
+            if not pages:
+                logger.warning(f"Could not read or render {file_name}")
+                if not self.parse_35:
+                    continue
+                # A document error has position -1 only when no pages are known.
+                indices = indices or list(range(min(entry.get("num_pages") or 0, self.max_pages))) or [-1]
+                pages = [None] * len(indices)
 
-            page_images = self._render_with_timeout(pdf_bytes, file_name)
-            if not page_images:
-                logger.warning(f"No pages rendered from {file_name}; skipping")
-                continue
-
-            logger.debug(f"Rendered {file_name}: {len(page_images)} pages")
-            for page_num, page_img in enumerate(page_images):
+            for page_num, page_img in enumerate(pages):
+                details = {}
+                if self.parse_35:
+                    details["source_page_count"] = count
+                    details["materialize_error"] = None
+                    if page_img is None:
+                        details["materialize_error"] = "Page render failed" if count else "PDF read or render failed"
                 rows.append(
                     {
                         "sample_id": sample_id,
-                        "position": page_num,
+                        "position": indices[page_num] if indices else page_num,
                         "modality": "page_image",
                         "content_type": "image/png",
                         "text_content": "",
-                        "binary_content": image_to_bytes(page_img),
+                        "binary_content": (page_img or b"") if self.parse_35 else image_to_bytes(page_img),
+                        **details,
                         "source_ref": None,
                         "url": url,
                         "pdf_name": file_name,
@@ -237,10 +282,9 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         if not rows:
             return None
 
-        pages_df = pd.DataFrame(rows)
         return InterleavedBatch(
             dataset_name=task.dataset_name,
-            data=pa.Table.from_pandas(pages_df, preserve_index=False),
+            data=align_interleaved_table(pa.Table.from_pylist(rows)),
             _metadata=task._metadata,
             _stage_perf=task._stage_perf,
         )
