@@ -21,6 +21,7 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import PDFP
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.postprocess import NemotronParsePostprocessStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.preprocess import PDFPreprocessStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.server import create_nemotron_parse_inference_server
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.validation import validate_pdf_output
 
 __all__ = [
     "NemotronParseHTTPClientStage",
@@ -30,4 +31,5 @@ __all__ = [
     "PDFPartitioningStage",
     "PDFPreprocessStage",
     "create_nemotron_parse_inference_server",
+    "validate_pdf_output",
 ]

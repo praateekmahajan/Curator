@@ -143,6 +143,16 @@ The 3.5 reader appends `#page=<first index>` to each selected sample ID.
 Use `pdf_name`, `page_number`, then `position` to read the elements in source
 order across shards. Leave the field out to read the first `--max-pages` pages.
 
+After the writer finishes, check all local shards against the counted or
+explicit manifest for this run. A missing, unexpected or duplicate page raises
+`ValueError`. Recorded errors count as outcomes. The check reads no image data.
+
+```python
+from nemo_curator.stages.interleaved.pdf.nemotron_parse import validate_pdf_output
+
+print(validate_pdf_output("manifest.jsonl", "output"))
+```
+
 ## Output schema
 
 Each row in the output parquet is one **document element** in reading order:
