@@ -33,6 +33,7 @@ from PIL import Image
 
 DEFAULT_MIN_CROP_PX = 10
 DEFAULT_MAX_PAGES = 50
+_BLANK_PAGE_MAX_CONTRAST = 32
 _CV2_INSTALL_HINT = (
     "opencv-python-headless is required for Nemotron-Parse PDF processing. Install with: pip install nemo_curator[cv2]"
 )
@@ -148,13 +149,22 @@ def render_pdf_pages(
 
 
 def render_page_png(doc: Any, index: int, dpi: int) -> bytes | None:  # noqa: ANN401
-    """Return PNG bytes, empty bytes for a solid page, or None on failure."""
+    """Return PNG bytes, empty bytes for a blank page, or None on failure."""
     image = _render_page(doc, index, dpi / 72.0, (1664, 2048))
     if image is None:
         return None
-    # Even very faint text can be legible to Parse.
-    if all(low == high for low, high in image.getextrema()):
+    # Parse invents text on empty scans. Keep faint pages with a text layer.
+    low, high = image.convert("L").getextrema()
+    if low == high:
         return b""
+    if high - low <= _BLANK_PAGE_MAX_CONTRAST:
+        with (
+            contextlib.suppress(RuntimeError),
+            contextlib.closing(doc[index]) as page,
+            contextlib.closing(page.get_textpage()) as text,
+        ):
+            if not text.count_chars():
+                return b""
     return image_to_bytes(image)
 
 

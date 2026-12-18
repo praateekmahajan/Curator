@@ -211,6 +211,23 @@ class TestPDFPreprocessStage:
         doc.close()
         return pdf_bytes.getvalue()
 
+    def test_parse_35_keeps_faint_text(self):
+        import ctypes
+
+        import pypdfium2 as pdfium
+
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import render_page_png
+
+        with pdfium.PdfDocument.new() as doc:
+            page = doc.new_page(width=100, height=100)
+            text = pdfium.raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", 18)
+            assert pdfium.raw.FPDFText_SetText(text, (ctypes.c_ushort * 2)(ord("A"), 0))
+            assert pdfium.raw.FPDFPageObj_SetFillColor(text, 250, 250, 250, 255)
+            pdfium.raw.FPDFPage_InsertObject(page, text)
+            page.gen_content()
+            page.close()
+            assert render_page_png(doc, 0, 72)
+
     def test_parse_35_page_accounting(self, tmp_path: Path):
         pytest.importorskip("nemotron_parse")
         import os
@@ -225,11 +242,13 @@ class TestPDFPreprocessStage:
         from nemo_curator.tasks import FileGroupTask
 
         page = Image.new("RGB", (100, 100), "white")
-        page.paste((250, 250, 250), (10, 10, 50, 50))
+        page.paste((210, 210, 210), (10, 10, 50, 50))
+        blank_scan = Image.new("RGB", page.size, "white")
+        blank_scan.putpixel((5, 5), (245, 245, 245))
         page.save(
             tmp_path / "test.pdf",
             save_all=True,
-            append_images=[page, Image.new("RGB", page.size, "white"), page, page],
+            append_images=[page, blank_scan, page, page],
         )
         (tmp_path / "blank.pdf").write_bytes(self._make_minimal_pdf())
         pre = PDFPreprocessStage(pdf_dir=str(tmp_path), parse_35=True, dpi=72, max_pages=4)
