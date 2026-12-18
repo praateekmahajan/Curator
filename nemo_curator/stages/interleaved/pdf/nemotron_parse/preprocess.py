@@ -27,6 +27,7 @@ import pyarrow as pa
 from loguru import logger
 
 from nemo_curator.stages.base import ProcessingStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import selected_pages
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     extract_pdf_from_jsonl,
     extract_pdf_from_zip,
@@ -158,26 +159,30 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
     _RENDER_TIMEOUT_S: int = 60
 
-    def _render_with_timeout(self, pdf_bytes: bytes, file_name: str) -> tuple[int, list]:
+    def _render_with_timeout(self, pdf_bytes: bytes, entry: dict, indices: list[int] | None) -> tuple[int, list]:
         """Isolate PDFium hangs in a child. Keep completed pages if the child dies."""
+        file_name = entry["file_name"]
         pages: list = []
         count = size = 0
         # Skip a stalled page and restart on the next one, at most four times.
         for _ in range(5):
             try:
-                with self._renderer(pdf_bytes, len(pages)) as receive:
+                with self._renderer(pdf_bytes, indices, len(pages)) as receive:
                     if not self.parse_35:
                         images = receive()
                         return len(images), images
                     count = receive()
-                    size = min(count, self.max_pages)
+                    if entry.get("num_pages") not in (None, count) or (indices and indices[-1] >= count):
+                        msg = f"Manifest does not match {file_name} ({count} pages)"
+                        raise ValueError(msg)
+                    size = len(indices) if indices is not None else min(count, self.max_pages)
                     while len(pages) < size:
                         pages.append(receive())
             except (EOFError, OSError) as exc:
                 if not count:
                     logger.warning(f"Could not open or render {file_name}: {type(exc).__name__}")
                     return 0, []
-                index = len(pages)
+                index = indices[len(pages)] if indices is not None else len(pages)
                 logger.warning(f"Render failed on page {index} of {file_name}: {type(exc).__name__}")
                 pages.append(None)
             if len(pages) == size:
@@ -185,7 +190,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         return count, pages + [None] * (size - len(pages))
 
     @contextmanager
-    def _renderer(self, pdf_bytes: bytes, start: int) -> Iterator[Callable[[], Any]]:
+    def _renderer(self, pdf_bytes: bytes, indices: list[int] | None, start: int) -> Iterator[Callable[[], Any]]:
         # A pipe keeps one encoded page in flight and reports EOF on a native crash.
         ctx = multiprocessing.get_context("fork")
         reader, writer = ctx.Pipe(duplex=False)
@@ -199,7 +204,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
             with pdfium.PdfDocument(pdf_bytes) as doc:
                 writer.send(len(doc))
-                for index in range(start, min(len(doc), self.max_pages)):
+                selected = indices if indices is not None else range(min(len(doc), self.max_pages))
+                for index in selected[start:]:
                     writer.send(render_page_png(doc, index, self.dpi))
 
         def receive() -> Any:  # noqa: ANN401
@@ -233,16 +239,23 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
             file_name = entry["file_name"]
             url = entry.get("url", "")
             sample_id = file_name.rsplit(".", 1)[0]
+            indices = entry.get("selected_page_indices") if self.parse_35 else None
+            if indices is not None and len(selected_pages(entry)) > self.max_pages:
+                msg = f"Expected up to {self.max_pages} increasing nonnegative page indices for {file_name}"
+                raise ValueError(msg)
+            sample_id = f"{sample_id}#page={indices[0]}" if indices else sample_id
 
             pdf_bytes = (
                 jsonl_bytes.get(idx) if jsonl_bytes is not None else self._get_pdf_bytes(file_name, entry=entry)
             )
-            count, pages = self._render_with_timeout(pdf_bytes, file_name) if pdf_bytes else (0, [])
+            count, pages = self._render_with_timeout(pdf_bytes, entry, indices) if pdf_bytes else (0, [])
             if not pages:
                 logger.warning(f"Could not read or render {file_name}")
                 if not self.parse_35:
                     continue
-                pages = [None]
+                # A document error has position -1 only when no pages are known.
+                indices = indices or list(range(min(entry.get("num_pages") or 0, self.max_pages))) or [-1]
+                pages = [None] * len(indices)
 
             for page_num, page_img in enumerate(pages):
                 details = {}
@@ -254,7 +267,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
                 rows.append(
                     {
                         "sample_id": sample_id,
-                        "position": page_num if count else -1,
+                        "position": indices[page_num] if indices else page_num,
                         "modality": "page_image",
                         "content_type": "image/png",
                         "text_content": "",
