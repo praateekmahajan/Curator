@@ -39,6 +39,8 @@ from nemo_curator.tasks import EmptyTask
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from nemo_curator.tasks import InterleavedBatch
+
 
 def _empty_task() -> EmptyTask:
     return EmptyTask(dataset_name="test", data=None)
@@ -208,6 +210,92 @@ class TestPDFPreprocessStage:
         doc.save(pdf_bytes)
         doc.close()
         return pdf_bytes.getvalue()
+
+    def test_parse_35_keeps_faint_text(self):
+        import ctypes
+
+        import pypdfium2 as pdfium
+
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import render_page_png
+
+        with pdfium.PdfDocument.new() as doc:
+            page = doc.new_page(width=100, height=100)
+            text = pdfium.raw.FPDFPageObj_NewTextObj(doc, b"Helvetica", 18)
+            assert pdfium.raw.FPDFText_SetText(text, (ctypes.c_ushort * 2)(ord("A"), 0))
+            assert pdfium.raw.FPDFPageObj_SetFillColor(text, 250, 250, 250, 255)
+            pdfium.raw.FPDFPage_InsertObject(page, text)
+            page.gen_content()
+            page.close()
+            assert render_page_png(doc, 0, 72)
+
+    def test_parse_35_page_accounting(self, tmp_path: Path):
+        pytest.importorskip("nemotron_parse")
+        import os
+
+        from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
+        from nemo_curator.stages.interleaved.io.readers.parquet import InterleavedParquetReaderStage
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse import utils
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
+            PARSE_35_MODEL,
+            NemotronParseHTTPClientStage,
+        )
+        from nemo_curator.tasks import FileGroupTask
+
+        page = Image.new("RGB", (100, 100), "white")
+        page.paste((210, 210, 210), (10, 10, 50, 50))
+        blank_scan = Image.new("RGB", page.size, "white")
+        blank_scan.putpixel((5, 5), (245, 245, 245))
+        page.save(
+            tmp_path / "test.pdf",
+            save_all=True,
+            append_images=[page, blank_scan, page, page],
+        )
+        (tmp_path / "blank.pdf").write_bytes(self._make_minimal_pdf())
+        pre = PDFPreprocessStage(pdf_dir=str(tmp_path), parse_35=True, dpi=72, max_pages=4)
+        client = NemotronParseHTTPClientStage(model_name=PARSE_35_MODEL, endpoint="http://localhost/v1")
+        writer = InterleavedParquetWriterStage(
+            path=str(tmp_path), materialize_on_write=False, on_materialize_error="warn"
+        )
+
+        def parse(name: str) -> InterleavedBatch:
+            task = FileGroupTask(dataset_name="test", data=[json.dumps({"file_name": name})])
+            return NemotronParsePostprocessStage().process(client.process(pre.process(task)))
+
+        render = utils._render_page
+
+        def fail_second(doc: object, index: int, scale: float, size: tuple[int, int]) -> Image.Image | None:
+            if index == 1:
+                os._exit(1)  # Simulate a native crash inside the isolated PDFium process.
+            return render(doc, index, scale, size)
+
+        output = "<x_0><y_0>Label<x_0.5><y_1><class_Picture>"
+        choice = SimpleNamespace(message=SimpleNamespace(content=output), finish_reason="stop")
+        with (
+            patch.object(utils, "_render_page", fail_second),
+            patch(
+                "nemo_curator.models.client.openai_client.AsyncOpenAIClient.query_model_response",
+                return_value=SimpleNamespace(choices=[choice], usage=SimpleNamespace(completion_tokens=15)),
+            ) as request,
+        ):
+            result = parse("test.pdf")
+            missing = parse("missing.pdf")
+            blank = parse("blank.pdf")
+            assert request.await_count == 2
+        header, picture, failure, last = result.to_pyarrow().to_pylist()
+        info = json.loads(header["text_content"])
+        assert (info["num_pages"], info["source_page_count"], info["blank_pages"]) == (4, 5, [2])
+        assert Image.open(io.BytesIO(picture["binary_content"])).size == (50, 100)
+        assert picture["text_content"] == "Label"
+        assert failure["page_number"] == 1
+        assert failure["materialize_error"] == "Page render failed"
+        assert last["page_number"] == json.loads(last["source_ref"])["page"] == 3
+        assert missing.to_pyarrow().to_pylist()[0]["materialize_error"] == "PDF read or render failed"
+
+        assert json.loads(blank.to_pyarrow()["text_content"][0].as_py())["blank_pages"] == [0]
+        files = writer.process(blank).data + writer.process(result).data + writer.process(missing).data
+        batch = InterleavedParquetReaderStage().process(FileGroupTask(dataset_name="test", data=files))
+        assert len(batch.to_pyarrow()) == 6
+        assert batch.to_pyarrow()["materialize_error"].null_count == 4
 
     def test_pdf_dir_mode(self, tmp_path: Path):
         pdf_dir = tmp_path / "pdfs"

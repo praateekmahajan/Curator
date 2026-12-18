@@ -33,6 +33,7 @@ from PIL import Image
 
 DEFAULT_MIN_CROP_PX = 10
 DEFAULT_MAX_PAGES = 50
+_BLANK_PAGE_MAX_CONTRAST = 32
 _CV2_INSTALL_HINT = (
     "opencv-python-headless is required for Nemotron-Parse PDF processing. Install with: pip install nemo_curator[cv2]"
 )
@@ -145,6 +146,26 @@ def render_pdf_pages(
         if doc is not None:
             doc.close()
     return images
+
+
+def render_page_png(doc: Any, index: int, dpi: int) -> bytes | None:  # noqa: ANN401
+    """Return PNG bytes, empty bytes for a blank page, or None on failure."""
+    image = _render_page(doc, index, dpi / 72.0, (1664, 2048))
+    if image is None:
+        return None
+    # Parse invents text on empty scans. Keep faint pages with a text layer.
+    low, high = image.convert("L").getextrema()
+    if low == high:
+        return b""
+    if high - low <= _BLANK_PAGE_MAX_CONTRAST:
+        with (
+            contextlib.suppress(RuntimeError),
+            contextlib.closing(doc[index]) as page,
+            contextlib.closing(page.get_textpage()) as text,
+        ):
+            if not text.count_chars():
+                return b""
+    return image_to_bytes(image)
 
 
 def image_to_bytes(image: Image.Image, fmt: str = "PNG") -> bytes:
@@ -385,6 +406,8 @@ def build_interleaved_rows(  # noqa: PLR0913
     *,
     parse_35: bool = False,
     page_errors: list[str | None] | None = None,
+    source_page_count: int | None = None,
+    page_numbers: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -400,6 +423,8 @@ def build_interleaved_rows(  # noqa: PLR0913
         min_crop_px: Minimum pixel dimension for image crops.
         parse_35: Parse blocks in original page coordinates.
         page_errors: Render or inference failures by source page.
+        source_page_count: Page count before the cap, or zero for an unreadable PDF.
+        page_numbers: Zero-based physical page indices.
     """
     info: dict[str, Any] = {"url": url, "pdf_name": pdf_name, "num_pages": len(page_images)}
     rows: list[dict[str, Any]] = [
@@ -418,8 +443,11 @@ def build_interleaved_rows(  # noqa: PLR0913
     ]
 
     for i, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
-        page_num = i
+        page_num = page_numbers[i] if page_numbers else i
         error = page_errors[i] if page_errors else None
+        if page_num == -1:
+            rows[0]["materialize_error"] = error
+            continue
         page = {"sample_id": sample_id, "url": url, "pdf_name": pdf_name, "page_number": page_num}
         start = len(rows)
         if parse_35:
@@ -461,6 +489,14 @@ def build_interleaved_rows(  # noqa: PLR0913
                 }
             )
 
+    if source_page_count is not None and page_errors and page_numbers:
+        info["source_page_count"] = source_page_count
+        info["page_numbers"] = [] if page_numbers == [-1] else page_numbers
+        info["num_pages"] = len(info["page_numbers"])
+        info["blank_pages"] = [
+            page_numbers[i] for i, image in enumerate(page_images) if image is None and not page_errors[i]
+        ]
+        info["num_elements"] = len(rows) - 1
     rows[0]["text_content"] = json.dumps(info)
     return rows
 
