@@ -24,6 +24,7 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
     DEFAULT_MODEL_PATH,
     NemotronParseHTTPClientStage,
     NemotronParseInferenceStage,
+    is_parse_35,
 )
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import PDFPartitioningStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.postprocess import NemotronParsePostprocessStage
@@ -122,6 +123,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         if self.manifest_path is None:
             msg = "manifest_path is required"
             raise ValueError(msg)
+        parse_35 = is_parse_35(self.model_path)
         self._partitioner = PDFPartitioningStage(
             manifest_path=self.manifest_path,
             pdfs_per_task=self.pdfs_per_task,
@@ -137,6 +139,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             jsonl_base_dir=self.jsonl_base_dir,
             dpi=self.dpi,
             max_pages=self.max_pages,
+            parse_35=parse_35,
         )
         if self.inference_server_endpoint is None:
             self._inference = NemotronParseInferenceStage(

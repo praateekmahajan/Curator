@@ -93,8 +93,12 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
                     reorder_floaters=reorder,
                     min_crop_px=self.min_crop_px,
                     parse_35=parse_35,
+                    page_numbers=sorted_group["position"].tolist() if parse_35 else None,
                     page_errors=sorted_group["materialize_error"].to_numpy(na_value=None).tolist()
                     if parse_35
+                    else None,
+                    source_page_count=int(sorted_group["source_page_count"].iloc[0])
+                    if "source_page_count" in sorted_group
                     else None,
                 )
             )
