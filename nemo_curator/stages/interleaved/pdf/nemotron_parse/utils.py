@@ -344,15 +344,47 @@ def interleave_floaters(
     return result
 
 
+def _element_content(elem: dict, canvas: Image.Image, min_crop_px: int, *, parse_35: bool) -> dict[str, Any] | None:
+    cls = elem["class"]
+    text = elem["content"] if parse_35 else elem["text"]
+    if cls == "Picture" or (parse_35 and cls == "Chart"):
+        crop = crop_to_bbox(canvas, elem.get("bbox"), (canvas.height, canvas.width), min_crop_px)
+        if crop is not None:
+            return {
+                "modality": "image",
+                "content_type": "image/png",
+                "binary_content": image_to_bytes(crop),
+                "text_content": text,
+            }
+        if not parse_35:
+            return None
+        # Keep the recognized text even when the predicted crop is degenerate.
+    if parse_35 and not text.strip():
+        return None
+    mime = "text/markdown"
+    if cls == "Table" and parse_35:
+        # The model parser preserves unconverted LaTeX.
+        mime = "text/html" if "<table" in text else "text/plain"
+    return {
+        "modality": "table" if cls == "Table" else "text",
+        "content_type": mime,
+        "text_content": text,
+        "binary_content": None,
+    }
+
+
 def build_interleaved_rows(  # noqa: PLR0913
     sample_id: str,
     url: str,
     pdf_name: str,
-    page_images: list[Image.Image],
+    page_images: list[Image.Image | None],
     page_outputs: list[str],
     proc_size: tuple[int, int] = (2048, 1664),
     reorder_floaters: bool = True,
     min_crop_px: int = DEFAULT_MIN_CROP_PX,
+    *,
+    parse_35: bool = False,
+    page_errors: list[str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert Nemotron-Parse page outputs into interleaved-schema rows.
 
@@ -361,19 +393,21 @@ def build_interleaved_rows(  # noqa: PLR0913
         url: Source URL of the PDF.
         pdf_name: Original PDF filename.
         page_images: Rendered page images.
-        page_outputs: Raw Nemotron-Parse output per page.
+        page_outputs: Raw model output or JSON-encoded Parse 3.5 blocks.
         proc_size: Model processor's expected (height, width).
         reorder_floaters: If True, re-insert Pictures/Captions in reading order
             (needed for v1.1).  If False, preserve raw model output order (v1.2+).
         min_crop_px: Minimum pixel dimension for image crops.
+        parse_35: Parse blocks in original page coordinates.
+        page_errors: Render or inference failures by source page.
     """
+    info: dict[str, Any] = {"url": url, "pdf_name": pdf_name, "num_pages": len(page_images)}
     rows: list[dict[str, Any]] = [
         {
             "sample_id": sample_id,
             "position": -1,
             "modality": "metadata",
             "content_type": "application/json",
-            "text_content": json.dumps({"url": url, "pdf_name": pdf_name, "num_pages": len(page_images)}),
             "binary_content": None,
             "source_ref": None,
             "url": url,
@@ -383,10 +417,17 @@ def build_interleaved_rows(  # noqa: PLR0913
         }
     ]
 
-    position = 0
-    for page_num, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
-        canvas = build_canvas(page_img, proc_size)
-        elements = parse_nemotron_output(raw_output)
+    for i, (page_img, raw_output) in enumerate(zip(page_images, page_outputs, strict=True)):
+        page_num = i
+        error = page_errors[i] if page_errors else None
+        page = {"sample_id": sample_id, "url": url, "pdf_name": pdf_name, "page_number": page_num}
+        start = len(rows)
+        if parse_35:
+            canvas = page_img
+            elements = json.loads(raw_output or "[]")
+        else:
+            canvas = build_canvas(page_img, proc_size)
+            elements = parse_nemotron_output(raw_output)
 
         if reorder_floaters:
             anchored = [e for e in elements if e["class"] not in ("Picture", "Caption")]
@@ -396,40 +437,31 @@ def build_interleaved_rows(  # noqa: PLR0913
             ordered = elements
 
         for elem in ordered:
-            cls = elem["class"]
-            bbox = elem.get("bbox")
-            source_ref = json.dumps({"page": page_num, "bbox": bbox})
+            content = _element_content(elem, canvas, min_crop_px, parse_35=parse_35)
+            if content is not None:
+                rows.append(
+                    {
+                        **page,
+                        **content,
+                        "position": len(rows) - 1,
+                        "source_ref": json.dumps({"page": page_num, "bbox": elem.get("bbox")}),
+                        "element_class": elem["class"],
+                    }
+                )
 
-            if cls == "Picture":
-                modality, content_type = "image", "image/png"
-                cropped = crop_to_bbox(canvas, bbox, proc_size, min_crop_px)
-                if cropped is None:
-                    continue
-                binary, text = image_to_bytes(cropped), elem.get("text")
-            elif cls == "Table":
-                modality, content_type = "table", "text/markdown"
-                binary, text = None, elem["text"]
-            else:
-                modality, content_type = "text", "text/markdown"
-                binary, text = None, elem["text"]
-
+        if parse_35 and len(rows) == start and (error or page_img is not None):
             rows.append(
                 {
-                    "sample_id": sample_id,
-                    "position": position,
-                    "modality": modality,
-                    "content_type": content_type,
-                    "text_content": text,
-                    "binary_content": binary,
-                    "source_ref": source_ref,
-                    "url": url,
-                    "page_number": page_num,
-                    "pdf_name": pdf_name,
-                    "element_class": cls,
+                    **page,
+                    "position": len(rows) - 1,
+                    "modality": "text",
+                    "content_type": "text/markdown",
+                    "source_ref": json.dumps({"page": page_num, "bbox": None}),
+                    "materialize_error": error or "No usable page elements",
                 }
             )
-            position += 1
 
+    rows[0]["text_content"] = json.dumps(info)
     return rows
 
 

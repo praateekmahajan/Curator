@@ -20,7 +20,6 @@ import io
 from dataclasses import dataclass, field
 from typing import Any
 
-import pandas as pd
 import pyarrow as pa
 from PIL import Image
 
@@ -38,7 +37,7 @@ from nemo_curator.tasks.interleaved import INTERLEAVED_SCHEMA
 class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, InterleavedBatch]):
     """CPU stage: parse raw model output and build the final interleaved schema.
 
-    Reads page images from ``binary_content`` and raw Nemotron-Parse output
+    Reads page images from ``binary_content`` and raw output or Parse 3.5 blocks
     from ``text_content``, then constructs one row per element (text, image,
     table, metadata) in the interleaved schema.
 
@@ -72,6 +71,7 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
         proc_size = tuple(task._metadata.get("proc_size", self.proc_size))
         model_path = task._metadata.get("model_path", "")
         reorder = "v1.1" in model_path
+        parse_35 = task._metadata.get("parse_35", False)
 
         all_rows: list[dict[str, Any]] = []
         for sample_id, sample_group in pages.groupby("sample_id", sort=False):
@@ -79,7 +79,7 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
             url = str(sorted_group["url"].iloc[0])
             pdf_name = str(sorted_group["pdf_name"].iloc[0])
 
-            page_images = [Image.open(io.BytesIO(b)) for b in sorted_group["binary_content"]]
+            page_images = [Image.open(io.BytesIO(b)) if b else None for b in sorted_group["binary_content"]]
             page_outputs = [str(t) if t else "" for t in sorted_group["text_content"].tolist()]
 
             all_rows.extend(
@@ -92,20 +92,30 @@ class NemotronParsePostprocessStage(ProcessingStage[InterleavedBatch, Interleave
                     proc_size,
                     reorder_floaters=reorder,
                     min_crop_px=self.min_crop_px,
+                    parse_35=parse_35,
+                    page_errors=sorted_group["materialize_error"].to_numpy(na_value=None).tolist()
+                    if parse_35
+                    else None,
                 )
             )
 
         if not all_rows:
             return None
 
-        final_df = pd.DataFrame(all_rows)
-        for col in INTERLEAVED_SCHEMA.names:
-            if col not in final_df.columns:
-                final_df[col] = None
+        # Use the same schema for text-only, image, and failed-document shards.
+        schema = pa.schema(
+            [
+                *INTERLEAVED_SCHEMA,
+                ("url", pa.string()),
+                ("page_number", pa.int64()),
+                ("pdf_name", pa.string()),
+                ("element_class", pa.string()),
+            ]
+        )
 
         return InterleavedBatch(
             dataset_name=task.dataset_name,
-            data=pa.Table.from_pandas(final_df, preserve_index=False),
+            data=pa.Table.from_pylist(all_rows, schema=schema),
             _metadata=task._metadata,
             _stage_perf=task._stage_perf,
         )
