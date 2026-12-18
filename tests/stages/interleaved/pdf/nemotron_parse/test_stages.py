@@ -213,6 +213,8 @@ class TestPDFPreprocessStage:
 
     def test_parse_35_page_accounting(self, tmp_path: Path):
         pytest.importorskip("nemotron_parse")
+        import os
+
         from nemo_curator.stages.interleaved.io import InterleavedParquetWriterStage
         from nemo_curator.stages.interleaved.io.readers.parquet import InterleavedParquetReaderStage
         from nemo_curator.stages.interleaved.pdf.nemotron_parse import utils
@@ -245,7 +247,9 @@ class TestPDFPreprocessStage:
         render = utils._render_page
 
         def fail_second(doc: object, index: int, scale: float, size: tuple[int, int]) -> Image.Image | None:
-            return None if index == 1 else render(doc, index, scale, size)
+            if index == 1:
+                os._exit(1)  # Simulate a native crash inside the isolated PDFium process.
+            return render(doc, index, scale, size)
 
         output = "<x_0><y_0>Label<x_0.5><y_1><class_Picture>"
         choice = SimpleNamespace(message=SimpleNamespace(content=output), finish_reason="stop")

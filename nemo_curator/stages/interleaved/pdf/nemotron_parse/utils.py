@@ -26,13 +26,10 @@ import json
 import os
 import re
 import zipfile
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from loguru import logger
 from PIL import Image
-
-if TYPE_CHECKING:
-    from collections.abc import Iterator
 
 DEFAULT_MIN_CROP_PX = 10
 DEFAULT_MAX_PAGES = 50
@@ -113,19 +110,7 @@ def render_pdf_pages(
     max_pages: int = DEFAULT_MAX_PAGES,
     max_size: tuple[int, int] | None = (1664, 2048),
 ) -> list[Image.Image]:
-    """Return successfully rendered pages for legacy readers."""
-    return [image for _, image in iter_pdf_pages(pdf_bytes, dpi, max_pages, max_size) if image is not None]
-
-
-def iter_pdf_pages(
-    pdf_bytes: bytes,
-    dpi: int,
-    max_pages: int,
-    max_size: tuple[int, int] | None = (1664, 2048),
-    *,
-    indices: list[int] | None = None,
-) -> Iterator[tuple[int, Image.Image | None]]:
-    """Yield the source page count and one image per selected page, including failures.
+    """Render PDF pages to PIL images using pypdfium2.
 
     Follows the same pattern as NeMo-Retriever to avoid two pdfium pitfalls:
     1. Explicitly close each page/bitmap after use so the weakref finalizer
@@ -142,22 +127,35 @@ def iter_pdf_pages(
     """
     import pypdfium2 as pdfium
 
+    images: list[Image.Image] = []
     doc = None
     try:
         doc = pdfium.PdfDocument(pdf_bytes)
         base_scale = dpi / 72.0
-        count = len(doc)
-        for page_num in indices if indices is not None else range(min(count, max_pages)):
-            yield count, _render_page(doc, page_num, base_scale, max_size)
+        for page_num in range(min(len(doc), max_pages)):
+            img = _render_page(doc, page_num, base_scale, max_size)
+            if img is not None:
+                images.append(img)
     except Exception as e:  # noqa: BLE001
         # Encrypted and truncated PDFs fail here, in PdfDocument(). Callers treat
         # an empty render as "no pages", so without this the file is dropped with
         # no record of why.
         logger.warning(f"Failed to read PDF document: {type(e).__name__}: {e}")
-    finally:
+    with contextlib.suppress(Exception):
         if doc is not None:
-            with contextlib.suppress(Exception):
-                doc.close()
+            doc.close()
+    return images
+
+
+def render_page_png(doc: Any, index: int, dpi: int) -> bytes | None:  # noqa: ANN401
+    """Return PNG bytes, empty bytes for a solid page, or None on failure."""
+    image = _render_page(doc, index, dpi / 72.0, (1664, 2048))
+    if image is None:
+        return None
+    # Even very faint text can be legible to Parse.
+    if all(low == high for low, high in image.getextrema()):
+        return b""
+    return image_to_bytes(image)
 
 
 def image_to_bytes(image: Image.Image, fmt: str = "PNG") -> bytes:

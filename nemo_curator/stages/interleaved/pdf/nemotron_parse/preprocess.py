@@ -19,8 +19,9 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import pyarrow as pa
@@ -32,11 +33,14 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     extract_pdf_from_zip,
     extract_pdfs_from_jsonl_batch,
     image_to_bytes,
-    iter_pdf_pages,
+    render_page_png,
     render_pdf_pages,
 )
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import FileGroupTask, InterleavedBatch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
 
 
 @dataclass
@@ -75,6 +79,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         Maximum number of pages to render per PDF.
     parse_35
         Preserve failed pages and skip uniform pages before inference.
+    page_timeout_s
+        Maximum wait per Parse 3.5 page before restarting PDFium.
     """
 
     zip_base_dir: str | None = None
@@ -83,6 +89,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
     dpi: int = 300
     max_pages: int = 50
     parse_35: bool = field(default=False, kw_only=True)
+    page_timeout_s: float = field(default=30, kw_only=True)
     name: str = "pdf_preprocess"
     resources: Resources = field(default_factory=lambda: Resources(cpus=2.0))
 
@@ -149,66 +156,69 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
 
         return results
 
-    _RENDER_TIMEOUT_S: int = 60  # hard limit per PDF render; kills hung C-extension
+    _RENDER_TIMEOUT_S: int = 60
 
     def _render_with_timeout(self, pdf_bytes: bytes, file_name: str, indices: list[int] | None) -> tuple[int, list]:
-        """Render PDF with a process-based timeout.
+        """Isolate PDFium hangs in a child. Keep completed pages if the child dies."""
+        pages: list = []
+        count = size = 0
+        # Skip a stalled page and restart on the next one, at most three times.
+        for _ in range(4):
+            try:
+                with self._renderer(pdf_bytes, indices, len(pages)) as receive:
+                    if not self.parse_35:
+                        images = receive()
+                        return len(images), images
+                    count = receive()
+                    size = len(indices) if indices is not None else min(count, self.max_pages)
+                    while len(pages) < size:
+                        pages.append(receive())
+            except (EOFError, OSError) as exc:
+                if not count:
+                    logger.warning(f"Could not open or render {file_name}: {type(exc).__name__}")
+                    return 0, []
+                index = indices[len(pages)] if indices is not None else len(pages)
+                logger.warning(f"Render failed on page {index} of {file_name}: {type(exc).__name__}")
+                pages.append(None)
+            if len(pages) == size:
+                break
+        return count, pages + [None] * (size - len(pages))
 
-        SIGALRM cannot be used here because Xenna runs stage workers in non-main
-        threads and signal.signal() is restricted to the main thread.  Instead we
-        fork a child process (inheriting pdf_bytes via copy-on-write) and kill it
-        if it exceeds the timeout, which reliably escapes any C-extension hang.
-        """
-        dpi = self.dpi
-        max_pages = self.max_pages
-
+    @contextmanager
+    def _renderer(self, pdf_bytes: bytes, indices: list[int] | None, start: int) -> Iterator[Callable[[], Any]]:
+        # A pipe keeps one encoded page in flight and reports EOF on a native crash.
         ctx = multiprocessing.get_context("fork")
-        result_q: multiprocessing.Queue = ctx.Queue()
+        reader, writer = ctx.Pipe(duplex=False)
 
         def _worker() -> None:
-            try:
-                if self.parse_35:
-                    # Encode before advancing PDFium so the worker never holds a whole PDF of RGB bitmaps.
-                    pages = []
-                    count = 0
-                    for total, image in iter_pdf_pages(pdf_bytes, dpi, max_pages, indices=indices):
-                        count = total
-                        if image is None:
-                            pages.append(None)
-                        elif all(low == high for low, high in image.getextrema()):
-                            # Even very faint text can be legible to Parse. Only skip a single solid color.
-                            pages.append(b"")
-                        else:
-                            pages.append(image_to_bytes(image))
-                else:
-                    pages = render_pdf_pages(pdf_bytes, dpi=dpi, max_pages=max_pages)
-                    count = len(pages)
-                result_q.put((count, pages))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"Failed to render {file_name}: {exc}")
-                result_q.put((0, []))
+            if not self.parse_35:
+                writer.send(render_pdf_pages(pdf_bytes, dpi=self.dpi, max_pages=self.max_pages))
+                return
+
+            import pypdfium2 as pdfium
+
+            with pdfium.PdfDocument(pdf_bytes) as doc:
+                writer.send(len(doc))
+                selected = indices if indices is not None else range(min(len(doc), self.max_pages))
+                for index in selected[start:]:
+                    writer.send(render_page_png(doc, index, self.dpi))
+
+        def receive() -> Any:  # noqa: ANN401
+            if not reader.poll(self.page_timeout_s if self.parse_35 else self._RENDER_TIMEOUT_S):
+                raise TimeoutError
+            return reader.recv()
 
         proc = ctx.Process(target=_worker)
         proc.start()
-        # Drain the queue BEFORE joining. If we join first, the child can
-        # deadlock: after result_q.put(pages) the internal feeder thread must
-        # flush all serialized data through the OS pipe; with 50 pages at
-        # 300 DPI the pipe fills up and the feeder stalls until the parent
-        # reads. Since the parent is blocked in join(), neither side makes
-        # progress and the 60 s timeout fires on a perfectly valid render.
+        writer.close()
         try:
-            count, pages = result_q.get(timeout=self._RENDER_TIMEOUT_S)
-        except Exception:  # noqa: BLE001
-            count, pages = 0, []
-        proc.join(timeout=2)
-        if proc.is_alive():
-            proc.kill()
-            proc.join()
-            if not pages:
-                logger.warning(f"Render timed out ({self._RENDER_TIMEOUT_S}s) for {file_name}, skipping")
-                return 0, []
-            logger.debug(f"Forcibly cleaned up render process for {file_name} (result was obtained)")
-        return count, pages
+            yield receive
+        finally:
+            reader.close()
+            proc.join(timeout=1)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
 
     def process(self, task: FileGroupTask) -> InterleavedBatch | None:
         rows: list[dict[str, Any]] = []

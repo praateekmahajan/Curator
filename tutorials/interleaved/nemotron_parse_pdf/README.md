@@ -157,6 +157,11 @@ selected, `page_numbers`, and zero-based `blank_pages`. Only solid-color pages s
 so faint text and short headings still reach the model. Unreadable PDFs
 have an error on the metadata row. Failed pages retain their source number.
 
+If PDFium crashes or stalls for 30 seconds on a page, the reader marks that
+page failed and resumes at the next page. After three restarts in one selection,
+it marks any remaining pages failed. To retry slow pages separately, select
+their indices and raise `page_timeout_s` on `PDFPreprocessStage`.
+
 The first request is greedy with a repetition penalty of 1.1. Only truncated,
 unparseable, or repetitive pages are retried at temperatures 0.2 and 0.5.
 The tutorial keeps failures in Parquet with `on_materialize_error="warn"`. Check
