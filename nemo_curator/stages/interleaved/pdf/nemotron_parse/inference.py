@@ -24,7 +24,7 @@ import io
 import json
 import re
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -71,15 +71,10 @@ def is_parse_35(model_path: str) -> bool:
 
 
 def _nemotron_parse_server_generation_config(max_tokens: int, *, parse_35: bool = False) -> GenerationConfig:
+    sampling_params = _nemotron_parse_sampling_params(max_tokens)
     if parse_35:
-        from nemotron_parse.inference import GenerationSettings
-
-        sampling_params = {
-            **asdict(GenerationSettings(max_tokens=max_tokens, temperature=0, top_k=-1)),
-            "skip_special_tokens": False,
-        }
-    else:
-        sampling_params = _nemotron_parse_sampling_params(max_tokens)
+        # The initial request is greedy. Retries need more than one candidate token.
+        sampling_params["top_k"] = -1
     config_params = {key: value for key, value in sampling_params.items() if key in _OPENAI_GENERATION_CONFIG_FIELDS}
     extra_body = {key: value for key, value in sampling_params.items() if key not in config_params}
     return GenerationConfig(**config_params, extra_kwargs={"extra_body": extra_body})

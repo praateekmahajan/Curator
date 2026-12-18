@@ -32,7 +32,7 @@ uv pip install --no-deps ./parse35
 ```
 
 Use a trusted [model snapshot](https://huggingface.co/nvidia/Nemotron-3.5-Parse)
-on a shared path. The client uses its generation settings and postprocessor.
+on a shared path. The client uses the model package to parse the output.
 Dynamo installs the same snapshot in its workers for the vLLM plugin. We tested
 Dynamo 1.4.2 with vLLM 0.26.0. The bundled template supplies the image placeholder
 for Dynamo's Rust frontend. Leave the snapshot's chat template unchanged.
@@ -157,9 +157,9 @@ selected, `page_numbers`, and zero-based `blank_pages`. Only solid-color pages s
 so faint text and short headings still reach the model. Unreadable PDFs
 have an error on the metadata row. Failed pages retain their source number.
 
-The first request is greedy. Only truncated, unparseable, or repetitive pages
-are retried at temperatures 0.2 and 0.5. The tutorial uses
-`on_materialize_error="warn"` to keep failures in Parquet. Check
+The first request is greedy with a repetition penalty of 1.1. Only truncated,
+unparseable, or repetitive pages are retried at temperatures 0.2 and 0.5.
+The tutorial keeps failures in Parquet with `on_materialize_error="warn"`. Check
 `materialize_error` before consuming the output.
 
 **Read the output:**
