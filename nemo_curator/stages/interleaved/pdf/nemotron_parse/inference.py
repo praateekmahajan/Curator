@@ -24,7 +24,7 @@ import io
 import json
 import re
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -70,11 +70,8 @@ def is_parse_35(model_path: str) -> bool:
     return model_path == PARSE_35_MODEL or Path(model_path, "vllm_tied_patch", "plugin.py").is_file()
 
 
-def _nemotron_parse_server_generation_config(max_tokens: int, *, parse_35: bool = False) -> GenerationConfig:
-    sampling_params = _nemotron_parse_sampling_params(max_tokens)
-    if parse_35:
-        # The initial request is greedy. Retries need more than one candidate token.
-        sampling_params["top_k"] = -1
+def _nemotron_parse_server_generation_config(max_tokens: int, **overrides: float) -> GenerationConfig:
+    sampling_params = {**_nemotron_parse_sampling_params(max_tokens), **overrides}
     config_params = {key: value for key, value in sampling_params.items() if key in _OPENAI_GENERATION_CONFIG_FIELDS}
     extra_body = {key: value for key, value in sampling_params.items() if key not in config_params}
     return GenerationConfig(**config_params, extra_kwargs={"extra_body": extra_body})
@@ -429,25 +426,7 @@ class _HTTPPageResult:
     error: str | None = None
     retries: int = 0
     blocks: list[dict] = field(default_factory=list)
-
-    def parse_35(self, tokens: int, limit: int) -> str | None:
-        """Parse once and return the reason to retry, if any."""
-        from nemotron_parse import postprocess_document
-
-        if tokens >= limit:
-            return "Incomplete Parse 3.5 response (length)"
-        if self.finish_reason not in ("stop", "eos") or tokens < 1:
-            return f"Incomplete Parse 3.5 response ({self.finish_reason})"
-        try:
-            self.blocks = postprocess_document(self.text)["blocks"]
-        except (ValueError, IndexError, OverflowError):
-            return "Invalid Parse 3.5 output"
-        if not self.blocks:
-            return "No parseable blocks"
-        # At least 400 characters of consecutive repeats, ignoring layout coordinates.
-        if re.search(r"(.{20,128})\1{19}", "".join(b["text"] for b in self.blocks), re.DOTALL):
-            return "Repetitive output"
-        return None
+    request_failed: bool = False
 
 
 @dataclass
@@ -492,7 +471,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
                 "start with 32 concurrent requests per HTTP worker and tune on the target hardware and corpus",
                 self.inference_batch_size,
             )
-        self._generation_config = _nemotron_parse_server_generation_config(self.max_tokens, parse_35=self._parse_35)
+        self._generation_config = _nemotron_parse_server_generation_config(self.max_tokens)
 
     def inputs(self) -> tuple[list[str], list[str]]:
         return ["data"], []
@@ -502,6 +481,26 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
 
     def ray_stage_spec(self) -> dict[str, Any]:
         return {"is_actor_stage": False}
+
+    def _parse_35_response(self, result: _HTTPPageResult, tokens: int) -> str | None:
+        """Parse once and return the reason to retry, if any."""
+        from nemotron_parse import postprocess_document
+
+        if tokens >= self.max_tokens:
+            return "Incomplete Parse 3.5 response (length)"
+        if result.finish_reason not in ("stop", "eos") or tokens < 1:
+            return f"Incomplete Parse 3.5 response ({result.finish_reason})"
+        # The parser deduplicates blocks and drops unfinished text, hiding loops.
+        text = re.sub(r"<(?:[xy]_[0-9.]+|class_[^>]+)>", "", result.text)
+        if re.search(r"(.{20,128})\1{19}", text, re.DOTALL):
+            return "Repetitive output"
+        try:
+            result.blocks = postprocess_document(result.text)["blocks"]
+        except (ValueError, IndexError, OverflowError):
+            return "Invalid Parse 3.5 output"
+        if not any(b["content"].strip() or b["class"] in ("Picture", "Chart") for b in result.blocks):
+            return "No parseable blocks"
+        return None
 
     async def _query_page(
         self,
@@ -525,7 +524,10 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         for attempt, temperature in enumerate(temperatures):
             if attempt:
                 result.retries += 1
-                config = replace(config, temperature=temperature, seed=attempt)
+                # A top-k of one would keep retries greedy at any temperature.
+                config = _nemotron_parse_server_generation_config(
+                    self.max_tokens, temperature=temperature, seed=attempt, top_k=-1
+                )
             try:
                 response = await client.query_model_response(
                     model=self.model_name, messages=messages, generation_config=config
@@ -533,6 +535,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             except (APIConnectionError, InternalServerError, RateLimitError) as exc:
                 if not self._parse_35:
                     raise
+                result.request_failed = True
                 result.error = type(exc).__name__
                 break
             choice = response.choices[0] if response.choices else None
@@ -541,7 +544,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             tokens = int(getattr(response.usage, "completion_tokens", 0) or 0)
             result.output_tokens += tokens
             result.finish_reason = getattr(choice, "finish_reason", None)
-            result.error = result.parse_35(tokens, self.max_tokens) if self._parse_35 else None
+            result.error = self._parse_35_response(result, tokens) if self._parse_35 else None
             if not result.error:
                 break
         return result
@@ -555,12 +558,16 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             base_url=self.endpoint.rstrip("/"),
             timeout=self.request_timeout_s,
         )
+
+        # The HTTP client limits requests only after the page has been base64-encoded.
+        slots = asyncio.Semaphore(self.inference_batch_size)
+
+        async def query(data: bytes, content_type: str) -> _HTTPPageResult:
+            async with slots:
+                return await self._query_page(client, data, content_type)
+
         try:
-            return list(
-                await asyncio.gather(
-                    *(self._query_page(client, image_bytes, content_type) for image_bytes, content_type in images)
-                )
-            )
+            return list(await asyncio.gather(*(query(data, mime) for data, mime in images)))
         finally:
             if hasattr(client, "client"):
                 with contextlib.suppress(Exception):
@@ -611,6 +618,9 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
 
         request_start = time.perf_counter()
         results = asyncio.run(self._query_pages(images)) if images else []
+        if results and all(r.request_failed for r in results):
+            msg = f"All {len(results)} page requests failed, first error was {results[0].error}"
+            raise RuntimeError(msg)
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(

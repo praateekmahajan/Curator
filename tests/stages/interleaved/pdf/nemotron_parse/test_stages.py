@@ -768,14 +768,16 @@ class TestNemotronParseHTTPClientStage:
             return SimpleNamespace(choices=[choice], usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2))
 
         valid = "<x_0><y_0>ok<x_1><y_1><class_Text>"
-        loop = valid.replace("ok", "repetition " * 100)
+        loop = valid + "repetition " * 100
         request = AsyncMock(
             side_effect=[
                 response(valid),
                 response(valid, "length"),
                 response(loop),
                 response(valid),
-                *[response("invalid")] * 3,
+                response(valid.replace("ok", "")),
+                response(valid * 250),
+                response("invalid"),
             ]
         )
         client = SimpleNamespace(query_model_response=request)
@@ -787,6 +789,30 @@ class TestNemotronParseHTTPClientStage:
         assert failed.error == "No parseable blocks"
         temperatures = [call.kwargs["generation_config"].temperature for call in request.await_args_list]
         assert temperatures == [0, 0, 0.2, 0.5, 0, 0.2, 0.5]
+
+    def test_parse_35_server_outage_fails_task(self):
+        import httpx
+        import pyarrow as pa
+        from openai import APIConnectionError
+
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
+            PARSE_35_MODEL,
+            NemotronParseHTTPClientStage,
+        )
+        from nemo_curator.tasks import InterleavedBatch
+
+        stage = NemotronParseHTTPClientStage(model_name=PARSE_35_MODEL, endpoint="http://localhost/v1")
+        task = InterleavedBatch(
+            dataset_name="test", data=pa.table({"sample_id": ["p", "p"], "binary_content": [b"png", b"png"]})
+        )
+        error = APIConnectionError(request=httpx.Request("POST", stage.endpoint))
+        with (
+            patch(
+                "nemo_curator.models.client.openai_client.AsyncOpenAIClient.query_model_response", side_effect=error
+            ),
+            pytest.raises(RuntimeError, match="All 2 page requests failed"),
+        ):
+            stage.process(task)
 
     def test_terminal_request_failure_raises(self) -> None:
         from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (

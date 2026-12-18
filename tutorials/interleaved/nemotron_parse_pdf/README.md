@@ -73,7 +73,7 @@ uv run --no-sync python tutorials/interleaved/nemotron_parse_pdf/main.py \
     --pdf-dir /path/to/pdfs \
     --output-dir /path/to/output \
     --model-path "$PWD/parse35" \
-    --max-tokens 8744 \
+    --max-tokens 9000 \
     --inference-batch-size 32
 ```
 
@@ -145,8 +145,8 @@ Each row in the output parquet is one **document element** in reading order:
 | `sample_id` | string | PDF filename without extension, with a suffix for explicit page selections |
 | `position` | int | Element index within document |
 | `modality` | string | `text`, `image`, `table`, or `metadata` |
-| `content_type` | string | `text/markdown`, `text/html`, `image/png`, or `application/json` |
-| `text_content` | string | Markdown text or table content (HTML for 3.5) |
+| `content_type` | string | `text/markdown`, `text/html`, `text/plain`, `image/png`, or `application/json` |
+| `text_content` | string | Markdown text or table content (HTML for 3.5, plain text if conversion fails) |
 | `materialize_error` | string | PDF read, page render, or generation failure (3.5) |
 | `binary_content` | bytes | PNG bytes for image elements |
 | `page_number` | int | Source page (0-indexed) |
@@ -164,7 +164,8 @@ their indices and raise `page_timeout_s` on `PDFPreprocessStage`.
 
 The first request is greedy with a repetition penalty of 1.1. Only truncated,
 unparseable, or repetitive pages are retried at temperatures 0.2 and 0.5.
-The tutorial keeps failures in Parquet with `on_materialize_error="warn"`. Check
+The task fails if all requests exhaust transport retries. The tutorial keeps
+individual failures in Parquet with `on_materialize_error="warn"`. Check
 `materialize_error` before consuming the output.
 
 **Read the output:**

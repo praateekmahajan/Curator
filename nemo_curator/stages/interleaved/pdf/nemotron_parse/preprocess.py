@@ -23,7 +23,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-import pandas as pd
 import pyarrow as pa
 from loguru import logger
 
@@ -36,6 +35,7 @@ from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     render_page_png,
     render_pdf_pages,
 )
+from nemo_curator.stages.interleaved.utils.schema import align_interleaved_table
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import FileGroupTask, InterleavedBatch
 
@@ -278,10 +278,9 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         if not rows:
             return None
 
-        pages_df = pd.DataFrame(rows)
         return InterleavedBatch(
             dataset_name=task.dataset_name,
-            data=pa.Table.from_pandas(pages_df, preserve_index=False),
+            data=align_interleaved_table(pa.Table.from_pylist(rows)),
             _metadata=task._metadata,
             _stage_perf=task._stage_perf,
         )
