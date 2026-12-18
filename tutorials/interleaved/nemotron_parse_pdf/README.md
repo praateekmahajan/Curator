@@ -158,7 +158,7 @@ so faint text and short headings still reach the model. Unreadable PDFs
 have an error on the metadata row. Failed pages retain their source number.
 
 If PDFium crashes or stalls for 30 seconds on a page, the reader marks that
-page failed and resumes at the next page. After three restarts in one selection,
+page failed and resumes at the next page. After four restarts in one selection,
 it marks any remaining pages failed. To retry slow pages separately, select
 their indices and raise `page_timeout_s` on `PDFPreprocessStage`.
 

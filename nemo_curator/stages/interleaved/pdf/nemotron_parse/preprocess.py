@@ -162,8 +162,8 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
         """Isolate PDFium hangs in a child. Keep completed pages if the child dies."""
         pages: list = []
         count = size = 0
-        # Skip a stalled page and restart on the next one, at most three times.
-        for _ in range(4):
+        # Skip a stalled page and restart on the next one, at most four times.
+        for _ in range(5):
             try:
                 with self._renderer(pdf_bytes, indices, len(pages)) as receive:
                     if not self.parse_35:
