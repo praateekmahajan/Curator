@@ -18,12 +18,35 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from itertools import islice
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from nemo_curator.stages.base import ProcessingStage
 from nemo_curator.stages.resources import Resources
 from nemo_curator.tasks import EmptyTask, FileGroupTask
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+
+def selected_pages(entry: dict) -> list[int] | range:
+    """Resolve the physical pages of a counted or explicitly selected manifest entry."""
+    count = entry.get("num_pages")
+    indices = entry.get("selected_page_indices")
+    if indices is None and type(count) is int and count > 0:
+        return range(count)
+    if (
+        isinstance(indices, list)
+        and indices
+        and all(type(i) is int and i >= 0 for i in indices)
+        and indices == sorted(set(indices))
+        and (count is None or (type(count) is int and indices[-1] < count))
+    ):
+        return indices
+    msg = f"Expected positive num_pages or increasing, in-range selected_page_indices for {entry['file_name']}"
+    raise ValueError(msg)
 
 
 @dataclass
@@ -51,6 +74,8 @@ class PDFPartitioningStage(ProcessingStage[EmptyTask, FileGroupTask]):
         Path to a JSONL file listing PDFs to process.
     pdfs_per_task
         Number of PDFs to pack into each FileGroupTask.
+    pages_per_task
+        Split or pack counted entries by page instead of PDF count.
     max_pdfs
         If set, limit the total number of PDFs to process.
     dataset_name
@@ -65,6 +90,7 @@ class PDFPartitioningStage(ProcessingStage[EmptyTask, FileGroupTask]):
 
     manifest_path: str
     pdfs_per_task: int = 10
+    pages_per_task: int | None = field(default=None, kw_only=True)
     max_pdfs: int | None = None
     dataset_name: str = "pdf_dataset"
     file_name_field: str = "file_name"
@@ -82,9 +108,9 @@ class PDFPartitioningStage(ProcessingStage[EmptyTask, FileGroupTask]):
     def num_workers(self) -> int | None:
         return 1
 
-    def _parse_manifest(self) -> list[str]:
-        """Read manifest and return list of JSON-serialized entries."""
-        entries: list[str] = []
+    def read_manifest(self, *, strict: bool = False) -> list[dict]:
+        """Expand the manifest into one record per PDF selection."""
+        entries: list[dict] = []
 
         with open(self.manifest_path) as f:
             for raw_line in f:
@@ -107,13 +133,19 @@ class PDFPartitioningStage(ProcessingStage[EmptyTask, FileGroupTask]):
                         if k not in (self.file_name_field, self.url_field, self.file_names_field)
                     }
                 else:
+                    if strict:
+                        msg = f"Missing {self.file_name_field} in {self.manifest_path}"
+                        raise ValueError(msg)
                     logger.warning(f"Skipping manifest line: no '{self.file_name_field}' or '{self.file_names_field}'")
                     continue
 
+                if strict and (not file_names or not all(file_names)):
+                    msg = f"Empty PDF filename in {self.manifest_path}"
+                    raise ValueError(msg)
                 for fname in dict.fromkeys(file_names):
                     if not fname:
                         continue
-                    entries.append(json.dumps({"file_name": fname, "url": url, **extra}))
+                    entries.append({"file_name": fname, "url": url, **extra})
 
                 if self.max_pdfs and len(entries) >= self.max_pdfs:
                     entries = entries[: self.max_pdfs]
@@ -121,13 +153,34 @@ class PDFPartitioningStage(ProcessingStage[EmptyTask, FileGroupTask]):
 
         return entries
 
-    def process(self, _: EmptyTask) -> list[FileGroupTask]:
-        entries = self._parse_manifest()
+    def _batches(self, entries: list[dict]) -> Iterator[list[dict]]:
+        if self.pages_per_task is None:
+            for i in range(0, len(entries), self.pdfs_per_task):
+                yield entries[i : i + self.pdfs_per_task]
+            return
+        if self.pages_per_task < 1:
+            msg = "pages_per_task must be positive"
+            raise ValueError(msg)
 
+        batch = []
+        remaining = self.pages_per_task
+        for entry in entries:
+            pages = iter(selected_pages(entry))
+            while chunk := list(islice(pages, remaining)):
+                batch.append({**entry, "selected_page_indices": chunk})
+                remaining -= len(chunk)
+                if not remaining:
+                    yield batch
+                    batch = []
+                    remaining = self.pages_per_task
+        if batch:
+            yield batch
+
+    def process(self, _: EmptyTask) -> list[FileGroupTask]:
+        entries = self.read_manifest(strict=self.pages_per_task is not None)
         tasks: list[FileGroupTask] = []
-        for i in range(0, len(entries), self.pdfs_per_task):
-            batch = entries[i : i + self.pdfs_per_task]
-            task_idx = i // self.pdfs_per_task
+        for task_idx, group in enumerate(self._batches(entries)):
+            batch = [json.dumps(entry) for entry in group]
             tasks.append(
                 FileGroupTask(
                     dataset_name=self.dataset_name,

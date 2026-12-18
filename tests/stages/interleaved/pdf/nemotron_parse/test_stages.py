@@ -77,6 +77,23 @@ def test_nemotron_parse_attention_backend_compatibility(
 
 
 class TestPDFPartitioningStage:
+    def test_page_budget(self, tmp_path: Path):
+        manifest = tmp_path / "input.jsonl"
+        manifest.write_text(
+            '{"file_name":"a.pdf","num_pages":5,"url":"a"}\n{"file_name":"b.pdf","selected_page_indices":[2,7]}\n'
+        )
+        tasks = PDFPartitioningStage(str(manifest), pages_per_task=3).process(_empty_task())
+        assert [[json.loads(x)["selected_page_indices"] for x in t.data] for t in tasks] == [
+            [[0, 1, 2]],
+            [[3, 4], [2]],
+            [[7]],
+        ]
+        assert json.loads(tasks[1].data[0])["url"] == "a"
+        assert tasks[1]._metadata["source_files"] == tasks[1].data
+        manifest.write_text('{"file_name":"unknown.pdf"}')
+        with pytest.raises(ValueError, match="num_pages"):
+            PDFPartitioningStage(str(manifest), pages_per_task=3).process(_empty_task())
+
     def test_worker_defaults(self, tmp_path: Path):
         manifest = tmp_path / "manifest.jsonl"
         manifest.write_text(json.dumps({"file_name": "a.pdf"}) + "\n")

@@ -27,6 +27,7 @@ import pyarrow as pa
 from loguru import logger
 
 from nemo_curator.stages.base import ProcessingStage
+from nemo_curator.stages.interleaved.pdf.nemotron_parse.partitioning import selected_pages
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.utils import (
     extract_pdf_from_jsonl,
     extract_pdf_from_zip,
@@ -235,12 +236,7 @@ class PDFPreprocessStage(ProcessingStage[FileGroupTask, InterleavedBatch]):
             url = entry.get("url", "")
             sample_id = file_name.rsplit(".", 1)[0]
             indices = entry.get("selected_page_indices") if self.parse_35 else None
-            if indices is not None and (
-                not isinstance(indices, list)
-                or not 0 < len(indices) <= self.max_pages
-                or any(type(i) is not int or i < 0 for i in indices)
-                or indices != sorted(set(indices))
-            ):
+            if indices is not None and len(selected_pages(entry)) > self.max_pages:
                 msg = f"Expected up to {self.max_pages} increasing nonnegative page indices for {file_name}"
                 raise ValueError(msg)
 

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from nemo_curator.stages.base import CompositeStage, ProcessingStage
 from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
@@ -63,6 +63,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         Maximum PDFs to process (for testing).
     dpi
         PDF rendering resolution.
+    pages_per_task
+        Parse 3.5 page budget per task. Overrides pdfs_per_task and max_pages.
     max_pages
         Maximum pages to render per PDF.
     inference_batch_size
@@ -99,6 +101,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     model_path: str = DEFAULT_MODEL_PATH
     backend: str = "vllm"
     pdfs_per_task: int = 10
+    pages_per_task: int | None = field(default=None, kw_only=True)
     max_pdfs: int | None = None
     dpi: int = 300
     max_pages: int = 50
@@ -123,7 +126,12 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         if self.manifest_path is None:
             msg = "manifest_path is required"
             raise ValueError(msg)
+        parse_35 = is_parse_35(self.model_path)
+        if self.pages_per_task is not None and not parse_35:
+            msg = "pages_per_task requires Parse 3.5"
+            raise ValueError(msg)
         self._partitioner = PDFPartitioningStage(
+            pages_per_task=self.pages_per_task,
             manifest_path=self.manifest_path,
             pdfs_per_task=self.pdfs_per_task,
             max_pdfs=self.max_pdfs,
@@ -137,8 +145,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             pdf_dir=self.pdf_dir,
             jsonl_base_dir=self.jsonl_base_dir,
             dpi=self.dpi,
-            max_pages=self.max_pages,
-            parse_35=is_parse_35(self.model_path),
+            max_pages=self.pages_per_task or self.max_pages,
+            parse_35=parse_35,
         )
         if self.inference_server_endpoint is None:
             self._inference = NemotronParseInferenceStage(

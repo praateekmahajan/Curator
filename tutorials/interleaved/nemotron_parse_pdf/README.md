@@ -123,8 +123,15 @@ The pipeline supports three input formats selected by a mutually exclusive flag:
 | `--zip-base-dir PATH` | CC-MAIN-style numbered zip archives |
 | `--jsonl-base-dir PATH` | GitHub-style JSONL with base64-encoded PDFs |
 
-For long PDFs, split a counted manifest into rows with `selected_page_indices`.
-Each row selects up to `--max-pages` increasing, zero-based indices.
+For Parse 3.5, pass `--pages-per-task 50` with one counted record per PDF,
+such as `{"file_name":"report.pdf","num_pages":125}`. The partitioner packs
+short PDFs together and splits long ones in manifest order. This replaces
+both `--pdfs-per-task` and `--max-pages`. Use the full physical page count.
+
+To select specific pages, supply `selected_page_indices` instead. The page
+budget also works with these selections. Without a budget, each selection
+must fit within `--max-pages`.
+Use increasing, zero-based indices.
 These two samples cover a five-page PDF with `--max-pages 3`.
 
 ```jsonl
