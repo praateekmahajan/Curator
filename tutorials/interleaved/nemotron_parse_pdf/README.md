@@ -139,6 +139,12 @@ Each row in the output parquet is one **document element** in reading order:
 | `page_number` | int | Source page (0-indexed) |
 | `url` | string | Source URL from manifest |
 
+The first request is greedy with a repetition penalty of 1.1. Only truncated,
+unparseable, or repetitive pages are retried at temperatures 0.2 and 0.5.
+The task fails if all requests exhaust transport retries. The tutorial keeps
+individual failures in Parquet with `on_materialize_error="warn"`. Check
+`materialize_error` before consuming the output.
+
 **Read the output:**
 
 ```python

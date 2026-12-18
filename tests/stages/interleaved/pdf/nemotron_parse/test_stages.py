@@ -681,6 +681,74 @@ class TestNemotronParseHTTPClientStage:
         assert max_active_requests == 2
         assert [result.text for result in results] == ["page-0", "page-1", "page-2"]
 
+    def test_parse_35_retries_only_unusable_pages(self):
+        pytest.importorskip("nemotron_parse")
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
+            PARSE_35_MODEL,
+            NemotronParseHTTPClientStage,
+        )
+
+        def response(text: str, reason: str = "stop") -> SimpleNamespace:
+            choice = SimpleNamespace(message=SimpleNamespace(content=text), finish_reason=reason)
+            return SimpleNamespace(choices=[choice], usage=SimpleNamespace(prompt_tokens=3, completion_tokens=2))
+
+        valid = "<x_0><y_0>ok<x_1><y_1><class_Text>"
+        loop = valid + "repetition " * 100
+        request = AsyncMock(
+            side_effect=[
+                response(valid),
+                response(valid, "length"),
+                response(loop),
+                response(valid),
+                response(valid.replace("ok", "")),
+                response(valid * 250),
+                response("invalid"),
+            ]
+        )
+        client = SimpleNamespace(query_model_response=request)
+        stage = NemotronParseHTTPClientStage(model_name=PARSE_35_MODEL, endpoint="http://localhost/v1")
+        clean, recovered, failed = [asyncio.run(stage._query_page(client, b"png", "image/png")) for _ in range(3)]
+        assert clean.blocks == recovered.blocks
+        assert recovered.error is None
+        assert (clean.retries, recovered.retries, recovered.output_tokens) == (0, 2, 6)
+        assert failed.error == "No parseable blocks"
+        temperatures = [call.kwargs["generation_config"].temperature for call in request.await_args_list]
+        assert temperatures == [0, 0, 0.2, 0.5, 0, 0.2, 0.5]
+
+    def test_parse_35_only_isolates_page_errors(self):
+        import httpx
+        import pyarrow as pa
+        from openai import APIConnectionError, BadRequestError
+
+        from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
+            PARSE_35_MODEL,
+            NemotronParseHTTPClientStage,
+        )
+        from nemo_curator.tasks import InterleavedBatch
+
+        stage = NemotronParseHTTPClientStage(model_name=PARSE_35_MODEL, endpoint="http://localhost/v1")
+        task = InterleavedBatch(
+            dataset_name="test", data=pa.table({"sample_id": ["p", "p"], "binary_content": [b"png", b"png"]})
+        )
+        request = httpx.Request("POST", stage.endpoint)
+        api = "nemo_curator.models.client.openai_client.AsyncOpenAIClient.query_model_response"
+        with patch(api, side_effect=APIConnectionError(request=request)), pytest.raises(RuntimeError, match="All 2"):
+            stage.process(task)
+        response = httpx.Response(400, request=request)
+        bad = BadRequestError("bad parameter", response=response, body={})
+        with patch(api, side_effect=bad), pytest.raises(BadRequestError):
+            stage.process(task)
+        pytest.importorskip("nemotron_parse")
+        limit = BadRequestError("too long", response=response, body={"code": "context_length_exceeded"})
+        choice = SimpleNamespace(
+            message=SimpleNamespace(content="<x_0><y_0>ok<x_1><y_1><class_Text>"), finish_reason="stop"
+        )
+        good = SimpleNamespace(choices=[choice], usage=SimpleNamespace(completion_tokens=10))
+        with patch(api, side_effect=[good, limit]):
+            rows = stage.process(task).to_pyarrow().to_pylist()
+        assert json.loads(rows[0]["text_content"])[0]["content"] == "ok"
+        assert "context length" in rows[1]["materialize_error"]
+
     def test_terminal_request_failure_raises(self) -> None:
         from nemo_curator.stages.interleaved.pdf.nemotron_parse.inference import (
             NemotronParseHTTPClientStage,

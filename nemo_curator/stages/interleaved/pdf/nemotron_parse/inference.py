@@ -31,6 +31,7 @@ from typing import Any
 import pyarrow as pa
 import torch
 from loguru import logger
+from openai import APIConnectionError, BadRequestError, InternalServerError, RateLimitError
 from packaging.version import Version
 from PIL import Image
 
@@ -69,8 +70,8 @@ def is_parse_35(model_path: str) -> bool:
     return model_path == PARSE_35_MODEL or Path(model_path, "vllm_tied_patch", "plugin.py").is_file()
 
 
-def _nemotron_parse_server_generation_config(max_tokens: int) -> GenerationConfig:
-    sampling_params = _nemotron_parse_sampling_params(max_tokens)
+def _nemotron_parse_server_generation_config(max_tokens: int, **overrides: float) -> GenerationConfig:
+    sampling_params = {**_nemotron_parse_sampling_params(max_tokens), **overrides}
     config_params = {key: value for key, value in sampling_params.items() if key in _OPENAI_GENERATION_CONFIG_FIELDS}
     extra_body = {key: value for key, value in sampling_params.items() if key not in config_params}
     return GenerationConfig(**config_params, extra_kwargs={"extra_body": extra_body})
@@ -423,7 +424,9 @@ class _HTTPPageResult:
     output_tokens: int = 0
     finish_reason: str | None = None
     error: str | None = None
+    retries: int = 0
     blocks: list[dict] = field(default_factory=list)
+    request_failed: bool = False
 
 
 @dataclass
@@ -435,7 +438,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
     served name. We validated ``inference_batch_size=32`` on 8 H100 GPUs as a
     starting point; tune the concurrency on the target hardware and corpus.
     ``proc_size`` must match the served model's image processor.
-    Parse 3.5 records unusable responses as page errors.
+    Parse 3.5 retries unusable pages with sampling, then records page failures.
+    Earlier models raise on exhausted request retries.
     """
 
     endpoint: str
@@ -479,7 +483,7 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         return {"is_actor_stage": False}
 
     def _parse_35_response(self, result: _HTTPPageResult, tokens: int) -> str | None:
-        """Parse once and return the error, if any."""
+        """Parse once and return the reason to retry, if any."""
         from nemotron_parse import postprocess_document
 
         capped = tokens >= self.max_tokens or result.finish_reason == "length"
@@ -506,30 +510,51 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
         content_type: str,
     ) -> _HTTPPageResult:
         image_url = f"data:{content_type};base64,{base64.b64encode(image_bytes).decode('ascii')}"
-        response = await client.query_model_response(
-            model=self.model_name,
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": self.task_prompt or ""},
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                    ],
-                }
-            ],
-            generation_config=self._generation_config,
-        )
-
-        choice = response.choices[0] if response.choices else None
-        usage = response.usage
-        result = _HTTPPageResult(
-            text=str(getattr(getattr(choice, "message", None), "content", "") or ""),
-            prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
-            output_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
-            finish_reason=getattr(choice, "finish_reason", None),
-        )
-        if self._parse_35:
-            result.error = self._parse_35_response(result, result.output_tokens)
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": self.task_prompt or ""},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            }
+        ]
+        result = _HTTPPageResult()
+        config = self._generation_config
+        temperatures = (config.temperature, 0.2, 0.5) if self._parse_35 else (config.temperature,)
+        for attempt, temperature in enumerate(temperatures):
+            if attempt:
+                result.retries += 1
+                # A top-k of one would keep retries greedy at any temperature.
+                config = _nemotron_parse_server_generation_config(
+                    self.max_tokens, temperature=temperature, seed=attempt, top_k=-1
+                )
+            try:
+                response = await client.query_model_response(
+                    model=self.model_name, messages=messages, generation_config=config
+                )
+            except BadRequestError as exc:
+                if not self._parse_35 or (
+                    exc.code != "context_length_exceeded" and "maximum context length" not in str(exc).lower()
+                ):
+                    raise
+                result.error = "Page exceeds model context length"
+                break
+            except (APIConnectionError, InternalServerError, RateLimitError) as exc:
+                if not self._parse_35:
+                    raise
+                result.request_failed = True
+                result.error = type(exc).__name__
+                break
+            choice = response.choices[0] if response.choices else None
+            result.text = str(getattr(getattr(choice, "message", None), "content", "") or "")
+            result.prompt_tokens += int(getattr(response.usage, "prompt_tokens", 0) or 0)
+            tokens = int(getattr(response.usage, "completion_tokens", 0) or 0)
+            result.output_tokens += tokens
+            result.finish_reason = getattr(choice, "finish_reason", None)
+            result.error = self._parse_35_response(result, tokens) if self._parse_35 else None
+            if not result.error:
+                return result
         return result
 
     async def _query_pages(self, images: list[tuple[bytes, str]]) -> list[_HTTPPageResult]:
@@ -575,6 +600,8 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
             "total_output_tokens": total_output_tokens,
             "total_output_chars": total_output_chars,
             "num_output_length_truncated": float(sum(result.finish_reason == "length" for result in results)),
+            "num_page_retries": float(sum(result.retries for result in results)),
+            "num_recovered_pages": float(sum(r.retries > 0 and not r.error for r in results)),
             "num_empty_outputs": float(sum(not result.text.strip() for result in results)),
         }
 
@@ -599,6 +626,9 @@ class NemotronParseHTTPClientStage(ProcessingStage[InterleavedBatch, Interleaved
 
         request_start = time.perf_counter()
         results = asyncio.run(self._query_pages(images)) if images else []
+        if results and all(r.request_failed for r in results):
+            msg = f"All {len(results)} page requests failed, first error was {results[0].error}"
+            raise RuntimeError(msg)
         request_time_s = time.perf_counter() - request_start
         self._log_metrics(
             self._build_metrics(
