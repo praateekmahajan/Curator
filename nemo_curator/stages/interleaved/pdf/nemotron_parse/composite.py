@@ -63,6 +63,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
         Maximum PDFs to process (for testing).
     dpi
         PDF rendering resolution.
+    recover_partial
+        Keep usable truncated 3.5 output when no retry succeeds.
     pages_per_task
         Parse 3.5 page budget per task. Overrides pdfs_per_task and max_pages.
     max_pages
@@ -101,6 +103,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
     model_path: str = DEFAULT_MODEL_PATH
     backend: str = "vllm"
     pdfs_per_task: int = 10
+    recover_partial: bool = field(default=False, kw_only=True)
     pages_per_task: int | None = field(default=None, kw_only=True)
     max_pdfs: int | None = None
     dpi: int = 300
@@ -127,8 +130,8 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
             msg = "manifest_path is required"
             raise ValueError(msg)
         parse_35 = is_parse_35(self.model_path)
-        if self.pages_per_task is not None and not parse_35:
-            msg = "pages_per_task requires Parse 3.5"
+        if (self.pages_per_task is not None or self.recover_partial) and not parse_35:
+            msg = "pages_per_task and recover_partial require Parse 3.5"
             raise ValueError(msg)
         self._partitioner = PDFPartitioningStage(
             pages_per_task=self.pages_per_task,
@@ -169,6 +172,7 @@ class NemotronParsePDFReader(CompositeStage[EmptyTask, InterleavedBatch]):
                 text_in_pic=self.text_in_pic,
                 request_timeout_s=self.inference_server_request_timeout_s,
                 max_retries=self.inference_server_max_retries,
+                recover_partial=self.recover_partial,
                 inference_batch_size=self.inference_batch_size,
                 max_tokens=self.max_tokens,
             ).with_(num_workers=self.inference_server_client_num_workers)
